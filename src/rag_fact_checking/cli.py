@@ -148,6 +148,7 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     verifier = None if args.no_verify else build_verifier(settings)
     if verifier is None:
         print("No verifier: only the retrieval experiment runs.", file=sys.stderr)
+    records: list[dict] | None = [] if args.records else None
     result = scifact.run_scifact(
         retriever,
         verifier,
@@ -158,7 +159,12 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
         top_k=settings.top_k,
         threshold=args.threshold,
         progress=lambda msg: print(msg, file=sys.stderr),
+        records=records,
     )
+    if records is not None:
+        from rag_fact_checking.evaluation.selective import save_records
+
+        save_records(records, args.records)
     result = {
         "benchmark": "SciFact",
         "split": args.split,
@@ -180,6 +186,36 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     print(text)
+    return 0
+
+
+def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import RULES, analyse, load_records
+
+    records = load_records(args.records, args.experiment)
+    if not records:
+        print(f"no {args.experiment!r} records in {args.records}", file=sys.stderr)
+        return 1
+    result = analyse(records, targets=args.coverage, reps=args.reps)
+    result = {"records": args.records, "experiment": args.experiment, **result}
+    cols = ["rule", "acc@0.6", "macroF1@0.6", "cov@0.6", "prec@0.6", "area"] + [
+        f"prec@cov>={t}" for t in args.coverage
+    ]
+    print("  ".join(c.ljust(14) for c in cols))
+    for rule in RULES:
+        e = result["rules"][rule]
+        ref = e["at_reference"]
+        row = [rule, ref["accuracy"], ref["macro_f1"], ref["coverage"], ref["precision"]]
+        row.append(e["area_precision_coverage"])
+        for t in args.coverage:
+            pc = e["precision_at_coverage"][str(t)]
+            row.append(f"{pc['value']} {pc['ci95']}")
+        print("  ".join(str(c).ljust(14) for c in row))
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return 0
 
 
@@ -402,7 +438,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verifier-model", default=None, help="NLI model name or local checkpoint")
     s.add_argument("--data-dir", default=None, help="cache for the dataset and the indexes")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.add_argument(
+        "--records",
+        default=None,
+        help="write one JSONL line per claim and experiment (windows and NLI probabilities)",
+    )
     s.set_defaults(func=cmd_eval_scifact)
+
+    s = sub.add_parser(
+        "decision-rules",
+        help="compare decision rules on saved records: precision at a given coverage",
+    )
+    s.add_argument("records", help="JSONL file written by `eval-scifact --records`")
+    s.add_argument("--experiment", choices=["oracle", "end_to_end"], default="end_to_end")
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.set_defaults(func=cmd_decision_rules)
 
     s = sub.add_parser(
         "finetune-nli", help="fine-tune the NLI verifier on SciFact train (needs [ml,bench])"

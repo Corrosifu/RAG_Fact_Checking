@@ -246,6 +246,39 @@ def oracle_probs(
     return out
 
 
+def make_record(
+    experiment: str,
+    claim: Claim,
+    verdict: Verdict,
+    confidence: float,
+    premises: Sequence[Any],
+    probs: Sequence[Any],
+    retrieved: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """One JSON-serialisable line per (claim, experiment): everything needed to re-decide."""
+    return {
+        "experiment": experiment,
+        "claim_id": claim.id,
+        "claim": claim.text,
+        "gold": claim.label.value,
+        "relevant": list(claim.relevant),
+        "retrieved": list(retrieved) if retrieved is not None else None,
+        "verdict": verdict.value,
+        "confidence": round(float(confidence), 6),
+        "windows": [
+            {
+                "doc_id": p.doc_id,
+                "chunk_id": p.chunk_id,
+                "text": p.text,
+                "entailment": round(float(pr.get("entailment", 0.0)), 6),
+                "contradiction": round(float(pr.get("contradiction", 0.0)), 6),
+                "neutral": round(float(pr.get("neutral", 0.0)), 6),
+            }
+            for p, pr in zip(premises, probs, strict=True)
+        ],
+    }
+
+
 def sweep_threshold(
     gold: Sequence[Verdict], probs: Sequence[Sequence[Any]], thresholds: Sequence[float]
 ) -> dict[float, dict[str, Any]]:
@@ -335,8 +368,14 @@ def run_scifact(
     threshold: float = 0.6,
     ks: Sequence[int] = (1, 5, 10),
     progress: Callable[[str], None] | None = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the three experiments; verification ones are skipped without a ``verifier``."""
+    """Run the three experiments; verification ones are skipped without a ``verifier``.
+
+    ``records``, when given, is filled with one dict per (claim, experiment) holding the evidence
+    windows and their NLI probabilities, so the decision rule can be re-run offline
+    (see :mod:`rag_fact_checking.evaluation.selective`) without calling the model again.
+    """
     from rag_fact_checking.verifier import verify_claim
 
     say = progress or (lambda _msg: None)
@@ -364,7 +403,10 @@ def run_scifact(
             [by_id[d] for d in c.cited if d in by_id], chunk_size, chunk_overlap, False
         )
         hits = [Hit(ch, 1.0) for ch in chunks]
-        oracle.append(verify_claim(c.text, hits, verifier, threshold)[0])
+        verdict, conf, premises, probs = verify_claim(c.text, hits, verifier, threshold)
+        oracle.append(verdict)
+        if records is not None:
+            records.append(make_record("oracle", c, verdict, conf, premises, probs))
         if i % 50 == 0:
             say(f"oracle {i}/{len(claims)}")
     result["oracle"] = classification_report(gold, oracle)
@@ -374,9 +416,15 @@ def run_scifact(
     start = time.perf_counter()
     end_to_end = []
     for i, c in enumerate(claims, 1):
-        end_to_end.append(
-            verify_claim(c.text, retriever.retrieve(c.text, top_k), verifier, threshold)[0]
-        )
+        hits = retriever.retrieve(c.text, top_k)
+        verdict, conf, premises, probs = verify_claim(c.text, hits, verifier, threshold)
+        end_to_end.append(verdict)
+        if records is not None:
+            records.append(
+                make_record(
+                    "end_to_end", c, verdict, conf, premises, probs, retrieved=unique_docs(hits)
+                )
+            )
         if i % 50 == 0:
             say(f"end-to-end {i}/{len(claims)}")
     result["end_to_end"] = classification_report(gold, end_to_end)

@@ -191,3 +191,24 @@ def test_abstract_predictions_judge_each_abstract_alone_and_cache():
         [claim], [["10"]], docs, verifier, chunk_size=50, chunk_overlap=5, cache=cache
     )
     assert len(verifier.calls) == n_calls  # second pass came from the cache
+
+
+def test_run_scifact_records_the_windows_and_probabilities():
+    docs = [Document("10", "Quantization reduces model size a lot.", "A")]
+    claims = [scifact.Claim(1, "doc10 quantization reduces model size", S, ("10",), ("10",))]
+    records: list = []
+    scifact.run_scifact(
+        FakeRetriever(docs),
+        StubVerifier(),
+        claims,
+        docs,
+        chunk_size=50,
+        chunk_overlap=5,
+        records=records,
+    )
+    assert [r["experiment"] for r in records] == ["oracle", "end_to_end"]
+    e2e = records[1]
+    assert e2e["gold"] == "SUPPORTED" and e2e["retrieved"] == ["10"]
+    assert e2e["windows"] and {"entailment", "contradiction", "neutral", "text"} <= set(
+        e2e["windows"][0]
+    )
