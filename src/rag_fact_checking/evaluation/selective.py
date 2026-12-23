@@ -34,7 +34,8 @@ S, R, N = Verdict.SUPPORTED, Verdict.REFUTED, Verdict.NOT_ENOUGH_INFO
 # current   : the shipped rule (a conflict between windows means NOT_ENOUGH_INFO)
 # strongest : the class with the highest probability over all windows wins, no conflict rule
 # margin    : like strongest, but the score is the gap between the two classes
-# top1      : only the single most decisive window is considered
+# top1      : only the first window counts, i.e. the one sharing most terms with the claim
+#             (windows are stored in that order); this is what a reranker's top-1 would give
 RULES = ("current", "strongest", "margin", "top1")
 DEFAULT_THRESHOLDS = tuple(round(0.05 * k, 2) for k in range(1, 20))
 
@@ -74,12 +75,12 @@ def decide(probs: Sequence[Probs], rule: str, threshold: float) -> Verdict:
         side, score = (S, ent) if ent >= con else (R, con)
     elif rule == "margin":
         side, score = (S if ent >= con else R), abs(ent - con)
-    else:  # top1
-        best = max(probs, key=lambda p: max(p["entailment"], p["contradiction"]))
+    else:  # top1: the first window only
+        first = probs[0]
         side, score = (
-            (S, best["entailment"])
-            if best["entailment"] >= best["contradiction"]
-            else (R, best["contradiction"])
+            (S, first["entailment"])
+            if first["entailment"] >= first["contradiction"]
+            else (R, first["contradiction"])
         )
     return side if score >= threshold else N
 
@@ -133,13 +134,16 @@ def precision_at_coverage(points: Sequence[dict[str, Any]], target: float) -> fl
     return max(ok) if ok else None
 
 
-def area_under_precision_coverage(points: Sequence[dict[str, Any]]) -> float:
-    """Trapezoid area under precision vs coverage (points without an answer are ignored)."""
-    pts = sorted(
-        ((p["coverage"], p["precision"]) for p in points if p["precision"] is not None),
-        key=lambda x: x[0],
-    )
-    return sum((x1 - x0) * (y0 + y1) / 2 for (x0, y0), (x1, y1) in zip(pts, pts[1:], strict=False))
+def mean_precision_at_coverage(
+    points: Sequence[dict[str, Any]], targets: Sequence[float]
+) -> float | None:
+    """Mean of the precision at each coverage target; ``None`` if a target cannot be reached.
+
+    Unlike the area under the curve, it is computed on the same coverage values for every rule,
+    so rules that reach different coverage ranges stay comparable.
+    """
+    values = [precision_at_coverage(points, t) for t in targets]
+    return None if any(v is None for v in values) else sum(values) / len(values)  # type: ignore[arg-type]
 
 
 def ece(confidences: Sequence[float], correct: Sequence[bool], bins: int = 10) -> float:
@@ -193,7 +197,7 @@ def analyse(
     reference_threshold: float = 0.6,
     reps: int = 500,
 ) -> dict[str, Any]:
-    """Compare every rule on the same records: operating point, area and precision at coverage."""
+    """Compare every rule on the same records: operating point and precision at coverage."""
     gold = [Verdict(r["gold"]) for r in records]
     probs = [window_probs(r) for r in records]
     n = len(records)
@@ -205,7 +209,7 @@ def analyse(
         ref = curve_point(gold, preds[reference_threshold], reference_threshold)
         entry: dict[str, Any] = {
             "at_reference": {k: _r(v) for k, v in ref.items()},
-            "area_precision_coverage": round(area_under_precision_coverage(points), 4),
+            "mean_precision_cov_0.2_0.4": _r(mean_precision_at_coverage(points, (0.2, 0.3, 0.4))),
             "precision_at_coverage": {},
             "curve": [{k: _r(v) for k, v in p.items()} for p in points],
         }
@@ -225,6 +229,133 @@ def analyse(
                 "minus_current_ci95": None if rule == "current" else bootstrap_ci(diff, n, reps),
             }
         out["rules"][rule] = entry
+    return out
+
+
+# --------------------------------------------------------------------------- calibration
+#
+# A threshold read off the curve of the claims it is evaluated on is optimistic. The protocol
+# below keeps the two apart: the operating point is chosen on one set of claims (the SciFact
+# *train* split, which the zero-shot verifiers have never seen) and applied unchanged to another
+# (the validation split), where coverage and precision are then measured.
+
+STRATEGIES = ("current", "strongest", "classwise")
+
+
+def claim_scores(probs: Sequence[Probs]) -> tuple[float, float]:
+    """Highest entailment and highest contradiction probability over a claim's windows."""
+    if not probs:
+        return 0.0, 0.0
+    return max(p["entailment"] for p in probs), max(p["contradiction"] for p in probs)
+
+
+def classwise_verdict(ent: float, con: float, t_support: float, t_refute: float) -> Verdict:
+    """The stronger class wins, but only if it clears *its own* threshold."""
+    side, score, threshold = (S, ent, t_support) if ent >= con else (R, con, t_refute)
+    return side if score >= threshold else N
+
+
+def candidate_predictions(
+    strategy: str, probs: Sequence[Sequence[Probs]], grid: Sequence[float] = DEFAULT_THRESHOLDS
+) -> dict[tuple[float, ...], list[Verdict]]:
+    """Verdicts of every claim for every threshold setting a strategy can take."""
+    if strategy == "current":
+        return {(t,): [decide(p, "current", t) for p in probs] for t in grid}
+    scores = [claim_scores(p) for p in probs]
+    if strategy == "strongest":
+        return {(t, t): [classwise_verdict(e, c, t, t) for e, c in scores] for t in grid}
+    if strategy == "classwise":
+        return {
+            (ts, tr): [classwise_verdict(e, c, ts, tr) for e, c in scores]
+            for ts in grid
+            for tr in grid
+        }
+    raise ValueError(f"unknown strategy {strategy!r}; use one of {STRATEGIES}")
+
+
+def select_params(
+    gold: Sequence[Verdict],
+    candidates: dict[tuple[float, ...], list[Verdict]],
+    target_coverage: float,
+) -> tuple[tuple[float, ...], dict[str, Any]] | None:
+    """The setting with the best precision among those that answer at least the target share.
+
+    Ties go to the higher coverage, then to the first setting in grid order, i.e. the lowest
+    thresholds of a plateau of equivalent settings: that lands on the edge of the plateau, so a
+    threshold chosen this way is fragile for claims whose score sits right on it.
+    ``None`` when no setting reaches the target.
+    """
+    best = None
+    for params, pred in candidates.items():
+        point = curve_point(gold, pred, 0.0, full=False)
+        if point["precision"] is None or point["coverage"] < target_coverage:
+            continue
+        key = (point["precision"], point["coverage"])
+        if best is None or key > best[0]:
+            best = (key, params, point)
+    return None if best is None else (best[1], best[2])
+
+
+def predict_with(
+    strategy: str, params: tuple[float, ...], probs: Sequence[Sequence[Probs]]
+) -> list[Verdict]:
+    """Apply a threshold setting chosen elsewhere."""
+    if strategy == "current":
+        return [decide(p, "current", params[0]) for p in probs]
+    return [classwise_verdict(*claim_scores(p), *params) for p in probs]
+
+
+def transfer(
+    train: Sequence[dict[str, Any]],
+    validation: Sequence[dict[str, Any]],
+    targets: Sequence[float] = (0.3, 0.5),
+    reps: int = 500,
+    grid: Sequence[float] = DEFAULT_THRESHOLDS,
+) -> dict[str, Any]:
+    """Choose thresholds on ``train`` for a coverage target, report them on ``validation``."""
+    g_tr = [Verdict(r["gold"]) for r in train]
+    g_va = [Verdict(r["gold"]) for r in validation]
+    p_tr = [window_probs(r) for r in train]
+    p_va = [window_probs(r) for r in validation]
+    n = len(validation)
+    candidates = {st: candidate_predictions(st, p_tr, grid) for st in STRATEGIES}
+    out: dict[str, Any] = {"train_claims": len(train), "validation_claims": n, "targets": {}}
+    for target in targets:
+        rows: dict[str, Any] = {}
+        val_preds: dict[str, list[Verdict]] = {}
+        for st in STRATEGIES:
+            chosen = select_params(g_tr, candidates[st], target)
+            if chosen is None:
+                rows[st] = None
+                continue
+            params, train_point = chosen
+            pred = predict_with(st, params, p_va)
+            val_preds[st] = pred
+            point = curve_point(g_va, pred, 0.0)
+
+            def stat(idx, pred=pred):
+                return curve_point(g_va, pred, 0.0, idx, False)["precision"]
+
+            rows[st] = {
+                "params": list(params),
+                "train": {k: _r(train_point[k]) for k in ("coverage", "precision")},
+                "validation": {
+                    k: _r(point[k]) for k in ("coverage", "precision", "accuracy", "macro_f1")
+                },
+                "precision_ci95": bootstrap_ci(stat, n, reps),
+            }
+        base = val_preds.get("current")
+        for st, row in rows.items():
+            if row is None or st == "current" or base is None:
+                continue
+
+            def diff(idx, pred=val_preds[st], base=base):
+                a = curve_point(g_va, pred, 0.0, idx, False)["precision"]
+                b = curve_point(g_va, base, 0.0, idx, False)["precision"]
+                return None if a is None or b is None else a - b
+
+            row["precision_minus_current_ci95"] = bootstrap_ci(diff, n, reps)
+        out["targets"][str(target)] = rows
     return out
 
 

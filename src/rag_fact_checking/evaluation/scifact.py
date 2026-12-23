@@ -369,8 +369,12 @@ def run_scifact(
     ks: Sequence[int] = (1, 5, 10),
     progress: Callable[[str], None] | None = None,
     records: list[dict[str, Any]] | None = None,
+    abstract_level: bool = True,
 ) -> dict[str, Any]:
     """Run the three experiments; verification ones are skipped without a ``verifier``.
+
+    ``abstract_level=False`` skips the published-metric experiment (not needed to calibrate a
+    decision rule, and it is the slowest part).
 
     ``records``, when given, is filled with one dict per (claim, experiment) holding the evidence
     windows and their NLI probabilities, so the decision rule can be re-run offline
@@ -431,6 +435,9 @@ def run_scifact(
     result["end_to_end"]["seconds_per_claim"] = round(
         (time.perf_counter() - start) / len(claims), 3
     )
+
+    if not abstract_level:
+        return result
 
     # 4. the published "Abstract Label-Only" metric, per (claim, abstract) pair
     cache: dict[tuple[int, str], list[Any]] = {}

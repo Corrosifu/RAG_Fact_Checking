@@ -27,9 +27,11 @@ def test_margin_rule_scores_the_gap_between_classes():
     assert selective.decide([p(0.95, 0.02)], "margin", 0.6) == S
 
 
-def test_top1_rule_uses_only_the_most_decisive_window():
+def test_top1_rule_uses_only_the_first_window_unlike_strongest():
+    # windows are stored most relevant first; the second one is more decisive but is ignored
     windows = [p(0.65, 0.1), p(0.1, 0.9)]
-    assert selective.decide(windows, "top1", 0.6) == R
+    assert selective.decide(windows, "top1", 0.6) == S
+    assert selective.decide(windows, "strongest", 0.6) == R
 
 
 def test_no_window_and_unknown_rule():
@@ -49,13 +51,14 @@ def test_curve_precision_rises_and_coverage_falls_with_the_threshold():
     assert high["coverage"] == 0.5 and high["precision"] == 1.0  # only the two surest answers
 
 
-def test_precision_at_coverage_and_area():
+def test_precision_at_coverage_and_its_mean_over_fixed_targets():
     preds = selective.predictions(PROBS, "strongest", [0.5, 0.9])
     pts = selective.curve(GOLD, preds)
     assert selective.precision_at_coverage(pts, 0.5) == 1.0
     assert selective.precision_at_coverage(pts, 1.0) == 0.75
     assert selective.precision_at_coverage(pts, 1.1) is None
-    assert selective.area_under_precision_coverage(pts) == pytest.approx(0.5 * (1.0 + 0.75) / 2)
+    assert selective.mean_precision_at_coverage(pts, (0.5, 1.0)) == pytest.approx((1.0 + 0.75) / 2)
+    assert selective.mean_precision_at_coverage(pts, (0.5, 1.1)) is None
 
 
 def test_a_threshold_that_answers_nothing_has_no_precision():
@@ -108,3 +111,60 @@ def test_analyse_and_records_roundtrip(tmp_path):
     # at 0.6 all four scores clear the threshold: everything is answered, one answer is wrong
     ref = out["rules"]["strongest"]["at_reference"]
     assert ref["coverage"] == 1.0 and ref["precision"] == 0.75
+
+
+def test_classwise_verdict_applies_the_threshold_of_the_winning_class():
+    assert selective.classwise_verdict(0.7, 0.1, 0.6, 0.9) == S
+    assert selective.classwise_verdict(0.1, 0.8, 0.6, 0.9) == N  # refuting needs 0.9
+    assert selective.classwise_verdict(0.1, 0.95, 0.6, 0.9) == R
+    assert selective.classwise_verdict(0.0, 0.0, 0.1, 0.1) == N
+
+
+def test_select_params_takes_the_most_precise_setting_that_meets_the_coverage():
+    gold = [S, S, R, N]
+    cands = {
+        (0.5,): [S, S, R, S],  # coverage 1.0, precision 0.75
+        (0.9,): [S, N, N, N],  # coverage 0.25, precision 1.0
+        (0.7,): [S, S, N, N],  # coverage 0.5, precision 1.0
+    }
+    assert selective.select_params(gold, cands, 0.5)[0] == (0.7,)
+    assert selective.select_params(gold, cands, 0.2)[0] == (0.7,)  # tie on precision: more coverage
+    assert selective.select_params(gold, cands, 1.1) is None
+
+
+def test_transfer_picks_thresholds_on_train_and_reports_them_on_validation():
+    def rec(gold, ent, con):
+        return {
+            "experiment": "end_to_end",
+            "gold": gold,
+            "windows": [
+                {
+                    "entailment": ent,
+                    "contradiction": con,
+                    "neutral": 1 - ent - con,
+                    "text": "w",
+                    "doc_id": "d",
+                    "chunk_id": "d#0",
+                }
+            ],
+        }
+
+    train = [
+        rec("SUPPORTED", 0.9, 0.0),
+        rec("SUPPORTED", 0.8, 0.1),
+        rec("NOT_ENOUGH_INFO", 0.0, 0.7),
+        rec("REFUTED", 0.0, 0.95),
+    ]
+    val = [
+        rec("SUPPORTED", 0.85, 0.0),
+        rec("NOT_ENOUGH_INFO", 0.0, 0.6),
+        rec("REFUTED", 0.0, 0.97),
+        rec("SUPPORTED", 0.7, 0.2),
+    ]
+    out = selective.transfer(train, val, targets=(0.5,), reps=20)
+    row = out["targets"]["0.5"]
+    assert out["train_claims"] == 4 and out["validation_claims"] == 4
+    # on train the wrong answer is the 0.7 refutation: a refute threshold above it is chosen
+    assert row["classwise"]["params"][1] > 0.7
+    assert row["classwise"]["validation"]["precision"] == 1.0
+    assert "precision_minus_current_ci95" in row["classwise"]

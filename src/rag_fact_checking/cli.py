@@ -160,6 +160,7 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
         threshold=args.threshold,
         progress=lambda msg: print(msg, file=sys.stderr),
         records=records,
+        abstract_level=not args.no_abstract_level,
     )
     if records is not None:
         from rag_fact_checking.evaluation.selective import save_records
@@ -200,7 +201,7 @@ def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     result = analyse(records, targets=args.coverage, reps=args.reps)
     result = {"records": args.records, "experiment": args.experiment, **result}
-    cols = ["rule", "acc@0.6", "macroF1@0.6", "cov@0.6", "prec@0.6", "area"] + [
+    cols = ["rule", "acc@0.6", "macroF1@0.6", "cov@0.6", "prec@0.6", "mean@.2-.4"] + [
         f"prec@cov>={t}" for t in args.coverage
     ]
     print("  ".join(c.ljust(14) for c in cols))
@@ -208,11 +209,47 @@ def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
         e = result["rules"][rule]
         ref = e["at_reference"]
         row = [rule, ref["accuracy"], ref["macro_f1"], ref["coverage"], ref["precision"]]
-        row.append(e["area_precision_coverage"])
+        row.append(e["mean_precision_cov_0.2_0.4"])
         for t in args.coverage:
             pc = e["precision_at_coverage"][str(t)]
             row.append(f"{pc['value']} {pc['ci95']}")
         print("  ".join(str(c).ljust(14) for c in row))
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import load_records, transfer
+
+    train = load_records(args.train, args.experiment)
+    validation = load_records(args.validation, args.experiment)
+    if not train or not validation:
+        print("no records of that experiment in one of the files", file=sys.stderr)
+        return 1
+    result = transfer(train, validation, args.coverage, args.reps)
+    result = {"train": args.train, "validation": args.validation, **result}
+    print(
+        f"train claims: {result['train_claims']}  validation claims: {result['validation_claims']}"
+    )
+    for target, rows in result["targets"].items():
+        print(f"\ntarget coverage >= {target} (thresholds chosen on train)")
+        print(
+            "strategy    thresholds(S,R)  train cov/prec  val cov  val prec (95% CI)  diff vs current"
+        )
+        for st, r in rows.items():
+            if r is None:
+                print(f"{st:11s} not reachable on train")
+                continue
+            tr, va = r["train"], r["validation"]
+            print(
+                f"{st:11s} {str(r['params']):16s} {tr['coverage']}/{tr['precision']}".ljust(48)
+                + f"{va['coverage']}  {va['precision']} {r['precision_ci95']}  "
+                + f"{r.get('precision_minus_current_ci95', '')}"
+            )
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -443,6 +480,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="write one JSONL line per claim and experiment (windows and NLI probabilities)",
     )
+    s.add_argument(
+        "--no-abstract-level",
+        action="store_true",
+        help="skip the published Abstract Label-Only metric (faster; for calibration runs)",
+    )
     s.set_defaults(func=cmd_eval_scifact)
 
     s = sub.add_parser(
@@ -455,6 +497,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
     s.set_defaults(func=cmd_decision_rules)
+
+    s = sub.add_parser(
+        "decision-transfer",
+        help="choose thresholds on one set of records, report them on another",
+    )
+    s.add_argument("train", help="records of the claims the thresholds are chosen on")
+    s.add_argument("validation", help="records of the claims the thresholds are reported on")
+    s.add_argument("--experiment", choices=["oracle", "end_to_end"], default="end_to_end")
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.set_defaults(func=cmd_decision_transfer)
 
     s = sub.add_parser(
         "finetune-nli", help="fine-tune the NLI verifier on SciFact train (needs [ml,bench])"
