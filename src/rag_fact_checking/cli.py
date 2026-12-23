@@ -238,7 +238,7 @@ def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
     for target, rows in result["targets"].items():
         print(f"\ntarget coverage >= {target} (thresholds chosen on train)")
         print(
-            "strategy    thresholds(S,R)  train cov/prec  val cov  val prec (95% CI)  diff vs current"
+            "strategy    thresholds(S,R)  train cov/prec  val cov  val prec (CI95)  diff vs current"
         )
         for st, r in rows.items():
             if r is None:
