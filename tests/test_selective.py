@@ -168,3 +168,53 @@ def test_transfer_picks_thresholds_on_train_and_reports_them_on_validation():
     assert row["classwise"]["params"][1] > 0.7
     assert row["classwise"]["validation"]["precision"] == 1.0
     assert "precision_minus_current_ci95" in row["classwise"]
+
+
+def _rec(claim, windows, retrieved):
+    return {"claim": claim, "gold": "SUPPORTED", "retrieved": retrieved, "windows": windows}
+
+
+def _win(doc, text):
+    return {
+        "doc_id": doc,
+        "chunk_id": doc + "#0",
+        "text": text,
+        "entailment": 0.9,
+        "contradiction": 0.0,
+        "neutral": 0.1,
+    }
+
+
+def test_window_filters_keep_top_document_and_enough_claim_terms():
+    rec = _rec(
+        "Quantization reduces transformer memory footprint",
+        [
+            _win("a", "Quantization reduces transformer memory footprint considerably."),
+            _win("a", "Unrelated sentence about cooking."),
+            _win("b", "Quantization of transformer weights."),
+        ],
+        ["a", "b"],
+    )
+    assert len(selective.filter_record(rec, "none")["windows"]) == 3
+    top = selective.filter_record(rec, "top1doc")["windows"]
+    assert {w["doc_id"] for w in top} == {"a"} and len(top) == 2
+    ov = selective.filter_record(rec, "overlap40")["windows"]
+    assert [w["doc_id"] for w in ov] == [
+        "a",
+        "b",
+    ]  # the cooking sentence goes, "b" keeps 2 of 4 terms
+    both = selective.filter_record(rec, "top1doc+overlap40")["windows"]
+    assert len(both) == 1
+    with pytest.raises(ValueError):
+        selective.filter_record(rec, "nope")
+
+
+def test_compare_filters_reports_difference_to_no_filter():
+    good = _rec("alpha beta gamma delta", [_win("a", "alpha beta gamma delta holds")], ["a"])
+    train = [good] * 4
+    val = [good] * 4
+    out = selective.compare_filters(
+        train, val, filters=("none", "top1doc"), targets=(0.5,), strategies=("strongest",), reps=20
+    )
+    assert out["filters"]["none"]["mean_windows"] == 1.0
+    assert "precision_minus_none_ci95" in out["filters"]["top1doc"]["results"]["strongest@0.5"]

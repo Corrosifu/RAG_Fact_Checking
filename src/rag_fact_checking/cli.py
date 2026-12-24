@@ -256,6 +256,34 @@ def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import compare_filters, load_records
+
+    train = load_records(args.train, "end_to_end")
+    validation = load_records(args.validation, "end_to_end")
+    if not train or not validation:
+        print("no end_to_end records in one of the files", file=sys.stderr)
+        return 1
+    result = compare_filters(train, validation, targets=args.coverage, reps=args.reps)
+    print(f"validation claims: {result['validation_claims']}")
+    print("filter              strategy@target     windows  cov    prec   diff vs none (CI95)")
+    for f, e in result["filters"].items():
+        for key, r in e["results"].items():
+            if r is None:
+                print(f"{f:19s} {key:19s} not reachable on train")
+                continue
+            print(
+                f"{f:19s} {key:19s} {e['mean_windows']:<8} {r['coverage']:<6} "
+                f"{r['precision']:<6} {r.get('precision_minus_none_ci95', '')}"
+            )
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def cmd_finetune_nli(args: argparse.Namespace, settings: Settings) -> int:
     from pathlib import Path
 
@@ -509,6 +537,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
     s.set_defaults(func=cmd_decision_transfer)
+
+    s = sub.add_parser(
+        "window-filters",
+        help="test stricter evidence-window filters on saved records (train -> validation)",
+    )
+    s.add_argument("train", help="records the thresholds are chosen on")
+    s.add_argument("validation", help="records the filters are reported on")
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.set_defaults(func=cmd_window_filters)
 
     s = sub.add_parser(
         "finetune-nli", help="fine-tune the NLI verifier on SciFact train (needs [ml,bench])"

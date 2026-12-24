@@ -27,6 +27,7 @@ from typing import Any
 
 from rag_fact_checking.evaluation.scifact import classification_report
 from rag_fact_checking.schemas import Verdict
+from rag_fact_checking.textutils import content_terms
 from rag_fact_checking.verifier import aggregate_verdict
 
 S, R, N = Verdict.SUPPORTED, Verdict.REFUTED, Verdict.NOT_ENOUGH_INFO
@@ -59,6 +60,38 @@ def window_probs(record: dict[str, Any]) -> list[Probs]:
     return [
         {k: w[k] for k in ("entailment", "contradiction", "neutral")} for w in record["windows"]
     ]
+
+
+# --------------------------------------------------------------------------- window filters
+#
+# The shipped evidence selection keeps any window sharing two content terms with the claim. These
+# filters re-select among the windows a run already recorded, so they can only *remove* windows:
+# they say whether a stricter selection helps, not whether a different retrieval or chunking would.
+
+FILTERS = ("none", "top1doc", "overlap40", "top1doc+overlap40")
+MIN_OVERLAP_FRACTION = 0.4
+
+
+def filter_record(record: dict[str, Any], name: str) -> dict[str, Any]:
+    """A copy of the record keeping only the windows the filter accepts."""
+    if name not in FILTERS:
+        raise ValueError(f"unknown filter {name!r}; use one of {FILTERS}")
+    windows = record["windows"]
+    if "top1doc" in name:
+        top = (record.get("retrieved") or [None])[0]
+        windows = [w for w in windows if w["doc_id"] == top]
+    if "overlap40" in name:
+        terms = content_terms(record["claim"])
+        windows = [
+            w
+            for w in windows
+            if terms and len(terms & content_terms(w["text"])) / len(terms) >= MIN_OVERLAP_FRACTION
+        ]
+    return {**record, "windows": windows}
+
+
+def apply_filter(records: Sequence[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    return [filter_record(r, name) for r in records] if name != "none" else list(records)
 
 
 def decide(probs: Sequence[Probs], rule: str, threshold: float) -> Verdict:
@@ -356,6 +389,72 @@ def transfer(
 
             row["precision_minus_current_ci95"] = bootstrap_ci(diff, n, reps)
         out["targets"][str(target)] = rows
+    return out
+
+
+def compare_filters(
+    train: Sequence[dict[str, Any]],
+    validation: Sequence[dict[str, Any]],
+    filters: Sequence[str] = FILTERS,
+    strategies: Sequence[str] = ("current", "classwise"),
+    targets: Sequence[float] = (0.3, 0.5),
+    reps: int = 500,
+    grid: Sequence[float] = DEFAULT_THRESHOLDS,
+) -> dict[str, Any]:
+    """For each window filter and strategy: thresholds chosen on train, precision on validation.
+
+    The difference to the ``none`` filter (same strategy, same target) is a paired bootstrap on
+    the validation claims. Windows are also counted, since fewer windows is also less compute.
+    """
+    g_tr = [Verdict(r["gold"]) for r in train]
+    g_va = [Verdict(r["gold"]) for r in validation]
+    n = len(validation)
+    preds: dict[tuple[str, str, float], list[Verdict]] = {}
+    out: dict[str, Any] = {"validation_claims": n, "filters": {}}
+    for f in filters:
+        tr, va = apply_filter(train, f), apply_filter(validation, f)
+        p_tr = [window_probs(r) for r in tr]
+        p_va = [window_probs(r) for r in va]
+        entry: dict[str, Any] = {
+            "mean_windows": round(sum(len(p) for p in p_va) / n, 2),
+            "no_window": sum(1 for p in p_va if not p),
+            "results": {},
+        }
+        for st in strategies:
+            cands = candidate_predictions(st, p_tr, grid)
+            for target in targets:
+                chosen = select_params(g_tr, cands, target)
+                if chosen is None:
+                    entry["results"][f"{st}@{target}"] = None
+                    continue
+                params, _ = chosen
+                pred = predict_with(st, params, p_va)
+                preds[(f, st, target)] = pred
+                pt = curve_point(g_va, pred, 0.0)
+                entry["results"][f"{st}@{target}"] = {
+                    "params": list(params),
+                    "coverage": _r(pt["coverage"]),
+                    "precision": _r(pt["precision"]),
+                    "accuracy": _r(pt["accuracy"]),
+                    "macro_f1": _r(pt["macro_f1"]),
+                }
+        out["filters"][f] = entry
+    for f in filters:
+        if f == "none":
+            continue
+        for key, res in out["filters"][f]["results"].items():
+            st, target = key.split("@")
+            base = preds.get(("none", st, float(target)))
+            mine = preds.get((f, st, float(target)))
+            if res is None or base is None or mine is None:
+                continue
+
+            def diff(idx, a=mine, b=base):
+                x = curve_point(g_va, a, 0.0, idx, False)["precision"]
+                y = curve_point(g_va, b, 0.0, idx, False)["precision"]
+                return None if x is None or y is None else x - y
+
+            res["precision_minus_none_ci95"] = bootstrap_ci(diff, n, reps)
     return out
 
 
