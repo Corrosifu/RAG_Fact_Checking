@@ -153,3 +153,20 @@ def test_unrecognisable_label_names_fail_loudly_instead_of_abstaining_silently()
 
     with pytest.raises(ValueError):
         normalise_labels({0: "LABEL_0", 1: "LABEL_1", 2: "LABEL_2"})
+
+
+def test_contradicts_is_recognised_as_contradiction():
+    from rag_fact_checking.verifier import normalise_labels
+
+    assert normalise_labels({0: "supports", 1: "nei", 2: "contradicts"}) == [
+        "entailment",
+        "neutral",
+        "contradiction",
+    ]
+
+
+def test_two_classes_mapping_to_the_same_name_are_rejected():
+    from rag_fact_checking.verifier import normalise_labels
+
+    with pytest.raises(ValueError, match="same NLI name"):
+        normalise_labels({0: "SUPPORT", 1: "ENTAILMENT", 2: "REFUTE"})

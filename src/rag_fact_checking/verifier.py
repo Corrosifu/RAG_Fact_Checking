@@ -105,6 +105,7 @@ LABEL_ALIASES = {
     "refutes": "contradiction",
     "refuted": "contradiction",
     "contradict": "contradiction",
+    "contradicts": "contradiction",
     "nei": "neutral",
     "not_enough_info": "neutral",
     "not enough info": "neutral",
@@ -122,6 +123,9 @@ def normalise_labels(id2label: dict[Any, Any]) -> list[str]:
     for _, v in sorted(id2label.items(), key=lambda kv: int(kv[0])):
         name = str(v).lower()
         labels.append(LABEL_ALIASES.get(name, name))
+    if len(set(labels)) != len(labels):
+        # Two classes mapped onto one name would overwrite each other's probability.
+        raise ValueError(f"two classes map to the same NLI name: {labels}")
     if "entailment" not in labels or "contradiction" not in labels:
         raise ValueError(
             f"cannot tell which class is entailment/contradiction in {labels}; "
