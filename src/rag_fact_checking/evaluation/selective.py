@@ -35,8 +35,9 @@ S, R, N = Verdict.SUPPORTED, Verdict.REFUTED, Verdict.NOT_ENOUGH_INFO
 # current   : the shipped rule (a conflict between windows means NOT_ENOUGH_INFO)
 # strongest : the class with the highest probability over all windows wins, no conflict rule
 # margin    : like strongest, but the score is the gap between the two classes
-# top1      : only the first window counts, i.e. the one sharing most terms with the claim
-#             (windows are stored in that order); this is what a reranker's top-1 would give
+# top1      : only the first stored window counts, i.e. the one sharing most terms with the claim
+#             (windows are stored in that order). This is NOT a reranker's top-1: for that, use
+#             the ``rerank1`` window filter.
 RULES = ("current", "strongest", "margin", "top1")
 DEFAULT_THRESHOLDS = tuple(round(0.05 * k, 2) for k in range(1, 20))
 
@@ -343,6 +344,19 @@ def predict_with(
     return [classwise_verdict(*claim_scores(p), *params) for p in probs]
 
 
+def _reject_shared_claims(
+    train: Sequence[dict[str, Any]], validation: Sequence[dict[str, Any]]
+) -> None:
+    """Thresholds chosen on claims that are also reported on would make the result optimistic."""
+    ids_tr = {r["claim_id"] for r in train if "claim_id" in r}
+    shared = ids_tr & {r["claim_id"] for r in validation if "claim_id" in r}
+    if shared:
+        raise ValueError(
+            f"{len(shared)} claim ids appear in both the selection and the reporting records "
+            f"(e.g. {sorted(shared)[:3]}): choose thresholds on claims that are not reported on"
+        )
+
+
 def transfer(
     train: Sequence[dict[str, Any]],
     validation: Sequence[dict[str, Any]],
@@ -351,6 +365,7 @@ def transfer(
     grid: Sequence[float] = DEFAULT_THRESHOLDS,
 ) -> dict[str, Any]:
     """Choose thresholds on ``train`` for a coverage target, report them on ``validation``."""
+    _reject_shared_claims(train, validation)
     g_tr = [Verdict(r["gold"]) for r in train]
     g_va = [Verdict(r["gold"]) for r in validation]
     p_tr = [window_probs(r) for r in train]
@@ -411,6 +426,7 @@ def compare_filters(
     The difference to the ``none`` filter (same strategy, same target) is a paired bootstrap on
     the validation claims. Windows are also counted, since fewer windows is also less compute.
     """
+    _reject_shared_claims(train, validation)
     g_tr = [Verdict(r["gold"]) for r in train]
     g_va = [Verdict(r["gold"]) for r in validation]
     n = len(validation)

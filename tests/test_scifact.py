@@ -209,9 +209,11 @@ def test_run_scifact_records_the_windows_and_probabilities():
     assert [r["experiment"] for r in records] == ["oracle", "end_to_end"]
     e2e = records[1]
     assert e2e["gold"] == "SUPPORTED" and e2e["retrieved"] == ["10"]
-    assert e2e["windows"] and {"entailment", "contradiction", "neutral", "text"} <= set(
-        e2e["windows"][0]
-    )
+    assert e2e["verdict"] == "SUPPORTED"
+    # the stored probabilities are the verifier's own outputs, not placeholders
+    window = e2e["windows"][0]
+    assert window["text"] == "Quantization reduces model size a lot."
+    assert (window["entailment"], window["contradiction"], window["neutral"]) == (0.95, 0.02, 0.03)
 
 
 def test_gold_sentence_records_use_only_the_annotated_sentences():
@@ -235,22 +237,28 @@ def test_gold_sentence_records_use_only_the_annotated_sentences():
 
 
 def test_abstract_predictions_can_filter_windows_before_the_nli():
-    seen = []
-
-    class Spy(StubVerifier):
-        def entailment_probs(self, claim, premises):
-            seen.append(len(premises))
-            return super().entailment_probs(claim, premises)
-
     docs = [Document("10", "First sentence about doc10. Second sentence about doc10 too.", "T")]
     claims = [scifact.Claim(1, "doc10 sentence", S, ("10",), ("10",))]
-    scifact.abstract_predictions(
-        claims,
-        [["10"]],
-        docs,
-        Spy(),
-        chunk_size=50,
-        chunk_overlap=5,
-        premise_filter=lambda claim, premises: premises[:1],
-    )
-    assert seen == [1]
+
+    def run(premise_filter):
+        verifier = StubVerifier()
+        scifact.abstract_predictions(
+            claims,
+            [["10"]],
+            docs,
+            verifier,
+            chunk_size=50,
+            chunk_overlap=5,
+            premise_filter=premise_filter,
+        )
+        return verifier.calls
+
+    assert run(None) and run(None)[0][1] >= 1  # without a filter the NLI sees the window
+    seen_by_filter = []
+
+    def drop_all(claim, premises):
+        seen_by_filter.append(len(premises))
+        return []
+
+    assert run(drop_all) == []  # the filter's (empty) answer is what reaches the NLI
+    assert seen_by_filter and seen_by_filter[0] >= 1

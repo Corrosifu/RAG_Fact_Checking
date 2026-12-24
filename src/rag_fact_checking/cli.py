@@ -117,6 +117,20 @@ def _scifact_retriever(settings, root, documents, extra, extra_names):
     return embedder, run, HybridRetriever.from_settings(run, embedder)
 
 
+def _distinct_paths(**paths: str | None) -> None:
+    """Refuse to write a result over a records file the same command reads or writes."""
+    from pathlib import Path
+
+    seen: dict[Path, str] = {}
+    for name, value in paths.items():
+        if not value:
+            continue
+        key = Path(value).resolve()
+        if key in seen:
+            raise ValueError(f"--{seen[key]} and --{name} point to the same file: {value}")
+        seen[key] = name
+
+
 def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     import dataclasses
     from datetime import date
@@ -125,6 +139,7 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     from rag_fact_checking.evaluation import scifact
     from rag_fact_checking.verifier import build_verifier
 
+    _distinct_paths(records=args.records, output=args.output)
     root = Path(args.data_dir) if args.data_dir else settings.data_dir / "scifact"
     documents = scifact.build_documents(scifact.read_parquet(scifact.download(root, "corpus")))
     rows = scifact.read_parquet(scifact.download(root, args.split))
@@ -195,6 +210,7 @@ def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
 
     from rag_fact_checking.evaluation.selective import RULES, analyse, load_records
 
+    _distinct_paths(records=args.records, output=args.output)
     records = load_records(args.records, args.experiment)
     if not records:
         print(f"no {args.experiment!r} records in {args.records}", file=sys.stderr)
@@ -212,7 +228,8 @@ def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
         row.append(e["mean_precision_cov_0.2_0.4"])
         for t in args.coverage:
             pc = e["precision_at_coverage"][str(t)]
-            row.append(f"{pc['value']} {pc['ci95']}")
+            paired = pc["minus_current_ci95"]
+            row.append(f"{pc['value']} {pc['ci95']}" + (f" d={paired}" if paired else ""))
         print("  ".join(str(c).ljust(14) for c in row))
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
@@ -225,6 +242,7 @@ def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
 
     from rag_fact_checking.evaluation.selective import load_records, transfer
 
+    _distinct_paths(train=args.train, validation=args.validation, output=args.output)
     train = load_records(args.train, args.experiment)
     validation = load_records(args.validation, args.experiment)
     if not train or not validation:
@@ -260,6 +278,7 @@ def cmd_rerank_records(args: argparse.Namespace, settings: Settings) -> int:
     from rag_fact_checking.evaluation import rerank
     from rag_fact_checking.evaluation.selective import load_records, save_records
 
+    _distinct_paths(records=args.records, output=args.output)
     records = load_records(args.records)
     scored = rerank.add_rerank_scores(
         records, rerank.load_cross_encoder(args.reranker or rerank.DEFAULT_RERANKER)
@@ -272,14 +291,20 @@ def cmd_rerank_records(args: argparse.Namespace, settings: Settings) -> int:
 def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
     from pathlib import Path
 
-    from rag_fact_checking.evaluation.selective import compare_filters, load_records
+    from rag_fact_checking.evaluation.selective import FILTERS, compare_filters, load_records
 
+    _distinct_paths(train=args.train, validation=args.validation, output=args.output)
     train = load_records(args.train, "end_to_end")
     validation = load_records(args.validation, "end_to_end")
     if not train or not validation:
         print("no end_to_end records in one of the files", file=sys.stderr)
         return 1
-    kwargs = {"filters": args.filters} if args.filters else {}
+    if args.filters:
+        filters = args.filters
+    else:  # the rerank filters need scores added by `rerank-records`
+        scored = any("rerank" in w for r in train for w in r["windows"])
+        filters = [f for f in FILTERS if scored or not f.startswith("rerank")]
+    kwargs = {"filters": filters}
     result = compare_filters(train, validation, targets=args.coverage, reps=args.reps, **kwargs)
     print(f"validation claims: {result['validation_claims']}")
     print("filter              strategy@target     windows  cov    prec   diff vs none (CI95)")
@@ -561,7 +586,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="compare decision rules on saved records: precision at a given coverage",
     )
     s.add_argument("records", help="JSONL file written by `eval-scifact --records`")
-    s.add_argument("--experiment", choices=["oracle", "end_to_end"], default="end_to_end")
+    s.add_argument(
+        "--experiment",
+        choices=["oracle", "end_to_end", "gold_sentences"],
+        default="end_to_end",
+    )
     s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
@@ -584,7 +613,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("train", help="records of the claims the thresholds are chosen on")
     s.add_argument("validation", help="records of the claims the thresholds are reported on")
-    s.add_argument("--experiment", choices=["oracle", "end_to_end"], default="end_to_end")
+    s.add_argument(
+        "--experiment",
+        choices=["oracle", "end_to_end", "gold_sentences"],
+        default="end_to_end",
+    )
     s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")

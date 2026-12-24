@@ -159,15 +159,25 @@ def test_transfer_picks_thresholds_on_train_and_reports_them_on_validation():
         rec("SUPPORTED", 0.85, 0.0),
         rec("NOT_ENOUGH_INFO", 0.0, 0.6),
         rec("REFUTED", 0.0, 0.97),
-        rec("SUPPORTED", 0.7, 0.2),
+        rec("NOT_ENOUGH_INFO", 0.9, 0.0),  # answered SUPPORTED on validation: a wrong answer
     ]
     out = selective.transfer(train, val, targets=(0.5,), reps=20)
     row = out["targets"]["0.5"]
     assert out["train_claims"] == 4 and out["validation_claims"] == 4
     # on train the wrong answer is the 0.7 refutation: a refute threshold above it is chosen
-    assert row["classwise"]["params"][1] > 0.7
-    assert row["classwise"]["validation"]["precision"] == 1.0
-    assert "precision_minus_current_ci95" in row["classwise"]
+    ts, tr = row["classwise"]["params"]
+    assert tr > 0.7
+    # the reported precision comes from the validation claims, computed independently here
+    answers = [
+        selective.classwise_verdict(e, c, ts, tr)
+        for e, c in [(0.85, 0), (0, 0.6), (0, 0.97), (0.9, 0)]
+    ]
+    gold = [selective.S, selective.N, selective.R, selective.N]
+    answered = [(a, g) for a, g in zip(answers, gold, strict=True) if a != selective.N]
+    expected = sum(a == g for a, g in answered) / len(answered)
+    assert row["classwise"]["validation"]["precision"] == pytest.approx(expected, abs=1e-4)
+    assert expected < row["classwise"]["train"]["precision"]  # validation is not the train point
+    assert isinstance(row["classwise"]["precision_minus_current_ci95"], tuple)
 
 
 def _rec(claim, windows, retrieved):
@@ -217,7 +227,9 @@ def test_compare_filters_reports_difference_to_no_filter():
         train, val, filters=("none", "top1doc"), targets=(0.5,), strategies=("strongest",), reps=20
     )
     assert out["filters"]["none"]["mean_windows"] == 1.0
-    assert "precision_minus_none_ci95" in out["filters"]["top1doc"]["results"]["strongest@0.5"]
+    # top1doc keeps the only window, so the paired difference to "none" is exactly zero
+    result = out["filters"]["top1doc"]["results"]["strongest@0.5"]
+    assert result["precision_minus_none_ci95"] == (0.0, 0.0)
 
 
 def test_rerank_scores_are_added_once_per_pair_and_filter_keeps_the_best():
@@ -237,3 +249,55 @@ def test_rerank_scores_are_added_once_per_pair_and_filter_keeps_the_best():
     assert [w["text"] for w in best] == ["a much longer window"]
     with pytest.raises(ValueError):
         selective.filter_record(rec, "rerank1")
+
+
+def test_overlap_filter_keeps_exactly_forty_percent_and_drops_less():
+    claim = "alpha beta gamma delta epsilon"  # five content terms
+    rec = _rec(
+        claim,
+        [
+            _win("a", "alpha beta"),  # 2 of 5 = 40 %: kept
+            _win("a", "alpha"),  # 1 of 5 = 20 %: dropped
+        ],
+        ["a"],
+    )
+    kept = selective.filter_record(rec, "overlap40")["windows"]
+    assert [w["text"] for w in kept] == ["alpha beta"]
+
+
+def test_transfer_and_filters_refuse_claims_present_on_both_sides():
+    shared = {**_rec("alpha beta", [_win("a", "alpha beta")], ["a"]), "claim_id": 7}
+    with pytest.raises(ValueError, match="both the selection and the reporting"):
+        selective.transfer([shared], [shared], targets=(0.5,), reps=5)
+    with pytest.raises(ValueError, match="both the selection and the reporting"):
+        selective.compare_filters([shared], [shared], filters=("none",), reps=5)
+
+
+def test_cli_refuses_to_write_a_result_over_its_own_records(tmp_path):
+    from rag_fact_checking.cli import _distinct_paths
+
+    _distinct_paths(records=str(tmp_path / "a.jsonl"), output=str(tmp_path / "b.json"))
+    _distinct_paths(records=str(tmp_path / "a.jsonl"), output=None)
+    with pytest.raises(ValueError, match="same file"):
+        _distinct_paths(
+            records=str(tmp_path / "a.jsonl"), output=str(tmp_path / "x" / ".." / "a.jsonl")
+        )
+
+
+def test_window_filters_command_skips_rerank_filters_when_records_have_no_scores(tmp_path):
+    from rag_fact_checking.cli import main
+
+    def rec(i):
+        return {
+            "experiment": "end_to_end",
+            "claim_id": i,
+            "claim": "alpha beta",
+            "gold": "SUPPORTED",
+            "retrieved": ["a"],
+            "windows": [_win("a", "alpha beta")],
+        }
+
+    train, val = tmp_path / "t.jsonl", tmp_path / "v.jsonl"
+    selective.save_records([rec(i) for i in range(4)], train)
+    selective.save_records([rec(i) for i in range(10, 14)], val)
+    assert main(["window-filters", str(train), str(val), "--coverage", "0.5", "--reps", "5"]) == 0
