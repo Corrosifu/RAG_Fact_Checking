@@ -7,7 +7,7 @@ unit-tested; :class:`NLIVerifier` supplies per-passage entailment probabilities.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 from rag_fact_checking.config import Settings
 from rag_fact_checking.schemas import EvidenceSentence, Hit, Premise, Verdict
@@ -96,6 +96,44 @@ def aggregate_verdict(
     return Verdict.NOT_ENOUGH_INFO, 1.0 - max(ent, con)
 
 
+# Models fine-tuned on fact-checking data name their classes after the verdict, not after NLI.
+LABEL_ALIASES = {
+    "support": "entailment",
+    "supports": "entailment",
+    "supported": "entailment",
+    "refute": "contradiction",
+    "refutes": "contradiction",
+    "refuted": "contradiction",
+    "contradict": "contradiction",
+    "contradicts": "contradiction",
+    "nei": "neutral",
+    "not_enough_info": "neutral",
+    "not enough info": "neutral",
+}
+
+
+def normalise_labels(id2label: dict[Any, Any]) -> list[str]:
+    """Class names in id order, mapped onto entailment / contradiction / neutral.
+
+    Raises when the classes cannot be recognised: ``aggregate_verdict`` reads probabilities by
+    these names, so a model with ``LABEL_0``-style classes would otherwise answer NOT_ENOUGH_INFO
+    to everything without any error.
+    """
+    labels = []
+    for _, v in sorted(id2label.items(), key=lambda kv: int(kv[0])):
+        name = str(v).lower()
+        labels.append(LABEL_ALIASES.get(name, name))
+    if len(set(labels)) != len(labels):
+        # Two classes mapped onto one name would overwrite each other's probability.
+        raise ValueError(f"two classes map to the same NLI name: {labels}")
+    if "entailment" not in labels or "contradiction" not in labels:
+        raise ValueError(
+            f"cannot tell which class is entailment/contradiction in {labels}; "
+            f"add the names to LABEL_ALIASES"
+        )
+    return labels
+
+
 class NLIVerifier:
     def __init__(self, model_name: str, token: str | None = None) -> None:
         try:
@@ -107,10 +145,14 @@ class NLIVerifier:
             ) from exc
         self._torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, token=token)
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, token=token
-        ).eval()
-        self._labels = [str(v).lower() for _, v in sorted(self.model.config.id2label.items())]
+        # Some checkpoints are stored in half precision and recent transformers keep that dtype;
+        # float32 keeps every verifier on the same numerical footing (and CPU kernels support it).
+        self.model = (
+            AutoModelForSequenceClassification.from_pretrained(model_name, token=token)
+            .float()
+            .eval()
+        )
+        self._labels = normalise_labels(self.model.config.id2label)
 
     def entailment_probs(  # pragma: no cover - needs model
         self, claim: str, premises: Sequence[Premise]

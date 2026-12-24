@@ -131,3 +131,42 @@ def test_evidence_sentences_are_labelled_and_sorted():
         ("s0", "neutral"),
     ]
     assert out[0].contradiction == 0.9 and out[0].chunk_id == "d#1"
+
+
+def test_label_names_of_fact_checking_models_are_mapped_to_nli_names():
+    from rag_fact_checking.verifier import normalise_labels
+
+    assert normalise_labels({0: "SUPPORT", 1: "NEI", 2: "REFUTE"}) == [
+        "entailment",
+        "neutral",
+        "contradiction",
+    ]
+    assert normalise_labels({"0": "entailment", "1": "neutral", "2": "contradiction"}) == [
+        "entailment",
+        "neutral",
+        "contradiction",
+    ]
+
+
+def test_unrecognisable_label_names_fail_loudly_instead_of_abstaining_silently():
+    from rag_fact_checking.verifier import normalise_labels
+
+    with pytest.raises(ValueError):
+        normalise_labels({0: "LABEL_0", 1: "LABEL_1", 2: "LABEL_2"})
+
+
+def test_contradicts_is_recognised_as_contradiction():
+    from rag_fact_checking.verifier import normalise_labels
+
+    assert normalise_labels({0: "supports", 1: "nei", 2: "contradicts"}) == [
+        "entailment",
+        "neutral",
+        "contradiction",
+    ]
+
+
+def test_two_classes_mapping_to_the_same_name_are_rejected():
+    from rag_fact_checking.verifier import normalise_labels
+
+    with pytest.raises(ValueError, match="same NLI name"):
+        normalise_labels({0: "SUPPORT", 1: "ENTAILMENT", 2: "REFUTE"})
