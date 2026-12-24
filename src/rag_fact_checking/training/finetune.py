@@ -41,7 +41,8 @@ def finetune(
     torch.manual_seed(seed)
     out = Path(out_dir)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name)
+    # Half-precision checkpoints must be trained in float32 (optimizer and loss run in float32).
+    model = AutoModelForSequenceClassification.from_pretrained(model_name).float()
     label2id = {str(k).lower(): v for k, v in model.config.label2id.items()}
     counts = Counter(p.label for p in pairs)
     weights = torch.tensor(

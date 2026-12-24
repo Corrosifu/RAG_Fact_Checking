@@ -141,9 +141,13 @@ class NLIVerifier:
             ) from exc
         self._torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, token=token)
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, token=token
-        ).eval()
+        # Some checkpoints are stored in half precision and recent transformers keep that dtype;
+        # float32 keeps every verifier on the same numerical footing (and CPU kernels support it).
+        self.model = (
+            AutoModelForSequenceClassification.from_pretrained(model_name, token=token)
+            .float()
+            .eval()
+        )
         self._labels = normalise_labels(self.model.config.id2label)
 
     def entailment_probs(  # pragma: no cover - needs model
