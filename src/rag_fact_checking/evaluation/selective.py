@@ -68,7 +68,7 @@ def window_probs(record: dict[str, Any]) -> list[Probs]:
 # filters re-select among the windows a run already recorded, so they can only *remove* windows:
 # they say whether a stricter selection helps, not whether a different retrieval or chunking would.
 
-FILTERS = ("none", "top1doc", "overlap40", "top1doc+overlap40")
+FILTERS = ("none", "top1doc", "overlap40", "top1doc+overlap40", "rerank1", "rerank2", "rerank3")
 MIN_OVERLAP_FRACTION = 0.4
 
 
@@ -77,6 +77,11 @@ def filter_record(record: dict[str, Any], name: str) -> dict[str, Any]:
     if name not in FILTERS:
         raise ValueError(f"unknown filter {name!r}; use one of {FILTERS}")
     windows = record["windows"]
+    if name.startswith("rerank"):
+        keep = int(name.removeprefix("rerank"))
+        if windows and "rerank" not in windows[0]:
+            raise ValueError("records carry no rerank scores; run `rerank-records` first")
+        windows = sorted(windows, key=lambda w: -w["rerank"])[:keep]
     if "top1doc" in name:
         top = (record.get("retrieved") or [None])[0]
         windows = [w for w in windows if w["doc_id"] == top]

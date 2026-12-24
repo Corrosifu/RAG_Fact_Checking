@@ -256,6 +256,19 @@ def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_rerank_records(args: argparse.Namespace, settings: Settings) -> int:
+    from rag_fact_checking.evaluation import rerank
+    from rag_fact_checking.evaluation.selective import load_records, save_records
+
+    records = load_records(args.records)
+    scored = rerank.add_rerank_scores(
+        records, rerank.load_cross_encoder(args.reranker or rerank.DEFAULT_RERANKER)
+    )
+    save_records(scored, args.output)
+    print(f"{len(scored)} records scored -> {args.output}")
+    return 0
+
+
 def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
     from pathlib import Path
 
@@ -266,7 +279,8 @@ def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
     if not train or not validation:
         print("no end_to_end records in one of the files", file=sys.stderr)
         return 1
-    result = compare_filters(train, validation, targets=args.coverage, reps=args.reps)
+    kwargs = {"filters": args.filters} if args.filters else {}
+    result = compare_filters(train, validation, targets=args.coverage, reps=args.reps, **kwargs)
     print(f"validation claims: {result['validation_claims']}")
     print("filter              strategy@target     windows  cov    prec   diff vs none (CI95)")
     for f, e in result["filters"].items():
@@ -547,7 +561,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.add_argument(
+        "--filters",
+        nargs="*",
+        default=None,
+        help="filters to compare (default: all; rerankK needs `rerank-records` output)",
+    )
     s.set_defaults(func=cmd_window_filters)
+
+    s = sub.add_parser(
+        "rerank-records",
+        help="score the recorded evidence windows with a cross-encoder reranker",
+    )
+    s.add_argument("records", help="JSONL written by `eval-scifact --records`")
+    s.add_argument("output", help="JSONL to write (same records plus a rerank score per window)")
+    s.add_argument("--reranker", default=None, help="sentence-transformers CrossEncoder name")
+    s.set_defaults(func=cmd_rerank_records)
 
     s = sub.add_parser(
         "finetune-nli", help="fine-tune the NLI verifier on SciFact train (needs [ml,bench])"

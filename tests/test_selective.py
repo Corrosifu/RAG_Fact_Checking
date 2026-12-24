@@ -218,3 +218,22 @@ def test_compare_filters_reports_difference_to_no_filter():
     )
     assert out["filters"]["none"]["mean_windows"] == 1.0
     assert "precision_minus_none_ci95" in out["filters"]["top1doc"]["results"]["strongest@0.5"]
+
+
+def test_rerank_scores_are_added_once_per_pair_and_filter_keeps_the_best():
+    from rag_fact_checking.evaluation import rerank
+
+    calls = []
+
+    def score(pairs):
+        calls.extend(pairs)
+        return [float(len(text)) for _, text in pairs]  # longer window = "more relevant"
+
+    rec = _rec("claim", [_win("a", "short"), _win("a", "a much longer window")], ["a"])
+    out = rerank.add_rerank_scores([rec, rec], score)
+    assert len(calls) == 2  # the shared pairs are scored once
+    assert [w["rerank"] for w in out[0]["windows"]] == [5.0, 20.0]
+    best = selective.filter_record(out[0], "rerank1")["windows"]
+    assert [w["text"] for w in best] == ["a much longer window"]
+    with pytest.raises(ValueError):
+        selective.filter_record(rec, "rerank1")
