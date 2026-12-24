@@ -202,6 +202,33 @@ Setup, per-class tables, training details, sources of the published numbers, the
 experiment and the limits of this comparison: [`docs/evaluation.md`](docs/evaluation.md). Raw
 results: [`docs/results/`](docs/results/).
 
+### Decision analysis (offline, on saved records)
+
+`ragfc eval-scifact --records PATH` saves, per claim, the retrieved abstracts, the evidence windows
+and the NLI probabilities, so decision rules can be compared without rerunning the models:
+`decision-rules`, `decision-transfer` (class-wise thresholds chosen on training claims, reported on
+validation), `window-filters` (keep fewer windows before the NLI), `rerank-records` (cross-encoder
+scores for the windows) and `eval-gold-sentences` (the NLI sees only the annotated rationale
+sentences). All intervals are paired bootstraps over claims. What these runs show (validation,
+300 claims, `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`):
+
+- **The NLI step is the bottleneck, not retrieval.** With the annotated sentences as premises the
+  off-the-shelf model reaches 54 % accuracy on the 188 claims that have evidence; with the whole
+  abstract 46 %; end to end 44 %. Retrieval puts the gold abstract in the top 5 for most claims.
+- **No decision rule beats the default** (`current`, threshold 0.6) reliably. Class-wise thresholds
+  help the small MiniLM verifier at 50 % coverage (+4 to +16 points of precision) but not the
+  stronger one, whose confident `REFUTED` answers are right only about half of the time.
+- **Fine-tuning the verifier is what moved the numbers.** Fine-tuned on 687 training claims
+  (122 held out to pick the epoch and threshold), 3 seeds: end-to-end accuracy 0.641 +/- 0.031
+  (0.523 off the shelf; paired intervals vs. the base model exclude 0 for each seed), Abstract
+  Label-Only F1 (open, top 3) 0.491 +/- 0.025. The 0.50 target was not reached on average.
+- **A reranker keeping the 3 best windows** cuts NLI calls by 56 % and adds 2 to 4 points of
+  precision at 30 % coverage for the fine-tuned model (bounds close to 0); not at 50 % coverage,
+  and keeping only 1 window hurts.
+- Limits: one dataset, 300 validation claims (margin of several points), seeds change the
+  held-out split, and SciFact's labels are looser than NLI entailment. SciFact is CC-BY-NC: models
+  fine-tuned on it are for research use. The fine-tuned checkpoints are not distributed.
+
 ### End-to-end evaluation
 
 `ragfc e2e` runs the whole pipeline (question to retrieval to answer to answer check, and claim to
