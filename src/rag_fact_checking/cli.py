@@ -298,6 +298,33 @@ def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_eval_gold_sentences(args: argparse.Namespace, settings: Settings) -> int:
+    import dataclasses
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation import scifact
+    from rag_fact_checking.evaluation.selective import save_records
+    from rag_fact_checking.verifier import build_verifier
+
+    root = Path(args.data_dir) if args.data_dir else settings.data_dir / "scifact"
+    corpus_rows = scifact.read_parquet(scifact.download(root, "corpus"))
+    sentences = {str(r["doc_id"]): list(r["abstract"]) for r in corpus_rows}
+    rows = scifact.read_parquet(scifact.download(root, args.split))
+    if args.verifier_model:
+        settings = dataclasses.replace(settings, verifier_model=args.verifier_model)
+    verifier = build_verifier(settings)
+    if verifier is None:
+        print("This needs a verifier (RAGFC_VERIFIER=nli).", file=sys.stderr)
+        return 1
+    claims = scifact.build_claims(rows)
+    records = scifact.gold_sentence_records(
+        claims, scifact.build_rationales(rows), sentences, verifier, args.threshold
+    )
+    save_records(records, args.records)
+    print(f"{len(records)} claims with gold evidence -> {args.records}")
+    return 0
+
+
 def cmd_finetune_nli(args: argparse.Namespace, settings: Settings) -> int:
     from pathlib import Path
 
@@ -539,6 +566,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
     s.set_defaults(func=cmd_decision_rules)
+
+    s = sub.add_parser(
+        "eval-gold-sentences",
+        help="give the NLI only the annotated evidence sentences (isolates the verifier)",
+    )
+    s.add_argument("--split", default="validation", choices=["train", "validation"])
+    s.add_argument("--threshold", type=float, default=0.6)
+    s.add_argument("--verifier-model", default=None)
+    s.add_argument("--data-dir", default=None)
+    s.add_argument("--records", required=True, help="JSONL to write")
+    s.set_defaults(func=cmd_eval_gold_sentences)
 
     s = sub.add_parser(
         "decision-transfer",

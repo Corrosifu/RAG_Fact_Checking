@@ -246,6 +246,39 @@ def oracle_probs(
     return out
 
 
+def gold_sentence_records(
+    claims: Sequence[Claim],
+    rationales: dict[int, list[tuple[str, Verdict, list[int]]]],
+    sentences: dict[str, list[str]],
+    verifier: Any,
+    threshold: float = 0.6,
+) -> list[dict[str, Any]]:
+    """Give the NLI only the sentences annotators marked as evidence: no retrieval, no selection.
+
+    Only claims with gold evidence can be tested (SUPPORTED / REFUTED); a NOT_ENOUGH_INFO claim
+    has no rationale. One window per annotated rationale (the listed sentences of one abstract,
+    in order), aggregated with the shipped rule. This isolates the verifier from everything that
+    decides *which* text it sees.
+    """
+    from rag_fact_checking.schemas import Premise
+    from rag_fact_checking.verifier import aggregate_verdict
+
+    records = []
+    for c in claims:
+        premises = []
+        for doc_id, _label, idx in rationales.get(c.id, []):
+            doc = sentences.get(doc_id, [])
+            text = " ".join(doc[i] for i in sorted(idx) if i < len(doc))
+            if text:
+                premises.append(Premise(text, doc_id, "", f"{doc_id}#gold"))
+        if not premises:
+            continue
+        probs = list(verifier.entailment_probs(c.text, premises))
+        verdict, confidence = aggregate_verdict(probs, threshold)
+        records.append(make_record("gold_sentences", c, verdict, confidence, premises, probs))
+    return records
+
+
 def make_record(
     experiment: str,
     claim: Claim,

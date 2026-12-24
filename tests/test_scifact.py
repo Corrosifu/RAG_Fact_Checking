@@ -212,3 +212,23 @@ def test_run_scifact_records_the_windows_and_probabilities():
     assert e2e["windows"] and {"entailment", "contradiction", "neutral", "text"} <= set(
         e2e["windows"][0]
     )
+
+
+def test_gold_sentence_records_use_only_the_annotated_sentences():
+    seen = []
+
+    class Spy(StubVerifier):
+        def entailment_probs(self, claim, premises):
+            seen.extend(p.text for p in premises)
+            return super().entailment_probs(claim, premises)
+
+    claims = [
+        scifact.Claim(1, "a supported claim", S, ("10",), ("10",)),
+        scifact.Claim(2, "no evidence claim", N, ("30",), ()),
+    ]
+    rationales = {1: [("10", S, [2, 0])]}
+    sentences = {"10": ["First.", "Second.", "Third."]}
+    recs = scifact.gold_sentence_records(claims, rationales, sentences, Spy())
+    assert [r["claim_id"] for r in recs] == [1]  # the claim without a rationale is skipped
+    assert recs[0]["experiment"] == "gold_sentences"
+    assert seen == ["First. Third."]  # annotated sentences only, in document order
