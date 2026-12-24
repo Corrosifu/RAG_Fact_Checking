@@ -359,12 +359,15 @@ def abstract_predictions(
     chunk_size: int = 200,
     chunk_overlap: int = 40,
     cache: dict[tuple[int, str], list[Any]] | None = None,
+    premise_filter: Callable[[str, list[Any]], list[Any]] | None = None,
 ) -> list[tuple[int, str, Verdict]]:
     """Label every candidate abstract of every claim on its own (full abstract as evidence).
 
     ``candidates[i]`` are the abstract ids to judge for ``claims[i]``: the cited abstracts in
     the "oracle abstract" setting, the retrieved ones in the "open" setting. NLI probabilities
-    are kept in ``cache`` so several thresholds or cut-offs reuse them.
+    are kept in ``cache`` so several thresholds or cut-offs reuse them. ``premise_filter(claim,
+    premises)`` may drop windows of one abstract before the NLI sees them (e.g. a reranker); a
+    cache must not be shared between runs that use different filters.
     """
     from rag_fact_checking.verifier import aggregate_verdict, select_premises
 
@@ -379,6 +382,8 @@ def abstract_predictions(
             if key not in cache:
                 chunks = chunk_documents([by_id[doc_id]], chunk_size, chunk_overlap, False)
                 premises = select_premises(claim.text, [Hit(ch, 1.0) for ch in chunks])
+                if premise_filter is not None and premises:
+                    premises = premise_filter(claim.text, premises)
                 cache[key] = (
                     list(verifier.entailment_probs(claim.text, premises)) if premises else []
                 )

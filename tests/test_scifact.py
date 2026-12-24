@@ -232,3 +232,25 @@ def test_gold_sentence_records_use_only_the_annotated_sentences():
     assert [r["claim_id"] for r in recs] == [1]  # the claim without a rationale is skipped
     assert recs[0]["experiment"] == "gold_sentences"
     assert seen == ["First. Third."]  # annotated sentences only, in document order
+
+
+def test_abstract_predictions_can_filter_windows_before_the_nli():
+    seen = []
+
+    class Spy(StubVerifier):
+        def entailment_probs(self, claim, premises):
+            seen.append(len(premises))
+            return super().entailment_probs(claim, premises)
+
+    docs = [Document("10", "First sentence about doc10. Second sentence about doc10 too.", "T")]
+    claims = [scifact.Claim(1, "doc10 sentence", S, ("10",), ("10",))]
+    scifact.abstract_predictions(
+        claims,
+        [["10"]],
+        docs,
+        Spy(),
+        chunk_size=50,
+        chunk_overlap=5,
+        premise_filter=lambda claim, premises: premises[:1],
+    )
+    assert seen == [1]
