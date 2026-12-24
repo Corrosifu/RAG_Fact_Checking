@@ -117,6 +117,20 @@ def _scifact_retriever(settings, root, documents, extra, extra_names):
     return embedder, run, HybridRetriever.from_settings(run, embedder)
 
 
+def _distinct_paths(**paths: str | None) -> None:
+    """Refuse to write a result over a records file the same command reads or writes."""
+    from pathlib import Path
+
+    seen: dict[Path, str] = {}
+    for name, value in paths.items():
+        if not value:
+            continue
+        key = Path(value).resolve()
+        if key in seen:
+            raise ValueError(f"--{seen[key]} and --{name} point to the same file: {value}")
+        seen[key] = name
+
+
 def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     import dataclasses
     from datetime import date
@@ -125,6 +139,7 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     from rag_fact_checking.evaluation import scifact
     from rag_fact_checking.verifier import build_verifier
 
+    _distinct_paths(records=args.records, output=args.output)
     root = Path(args.data_dir) if args.data_dir else settings.data_dir / "scifact"
     documents = scifact.build_documents(scifact.read_parquet(scifact.download(root, "corpus")))
     rows = scifact.read_parquet(scifact.download(root, args.split))
@@ -148,6 +163,7 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
     verifier = None if args.no_verify else build_verifier(settings)
     if verifier is None:
         print("No verifier: only the retrieval experiment runs.", file=sys.stderr)
+    records: list[dict] | None = [] if args.records else None
     result = scifact.run_scifact(
         retriever,
         verifier,
@@ -158,7 +174,13 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
         top_k=settings.top_k,
         threshold=args.threshold,
         progress=lambda msg: print(msg, file=sys.stderr),
+        records=records,
+        abstract_level=not args.no_abstract_level,
     )
+    if records is not None:
+        from rag_fact_checking.evaluation.selective import save_records
+
+        save_records(records, args.records)
     result = {
         "benchmark": "SciFact",
         "split": args.split,
@@ -180,6 +202,151 @@ def cmd_eval_scifact(args: argparse.Namespace, settings: Settings) -> int:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     print(text)
+    return 0
+
+
+def cmd_decision_rules(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import RULES, analyse, load_records
+
+    _distinct_paths(records=args.records, output=args.output)
+    records = load_records(args.records, args.experiment)
+    if not records:
+        print(f"no {args.experiment!r} records in {args.records}", file=sys.stderr)
+        return 1
+    result = analyse(records, targets=args.coverage, reps=args.reps)
+    result = {"records": args.records, "experiment": args.experiment, **result}
+    cols = ["rule", "acc@0.6", "macroF1@0.6", "cov@0.6", "prec@0.6", "mean@.2-.4"] + [
+        f"prec@cov>={t}" for t in args.coverage
+    ]
+    print("  ".join(c.ljust(14) for c in cols))
+    for rule in RULES:
+        e = result["rules"][rule]
+        ref = e["at_reference"]
+        row = [rule, ref["accuracy"], ref["macro_f1"], ref["coverage"], ref["precision"]]
+        row.append(e["mean_precision_cov_0.2_0.4"])
+        for t in args.coverage:
+            pc = e["precision_at_coverage"][str(t)]
+            paired = pc["minus_current_ci95"]
+            row.append(f"{pc['value']} {pc['ci95']}" + (f" d={paired}" if paired else ""))
+        print("  ".join(str(c).ljust(14) for c in row))
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_decision_transfer(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import load_records, transfer
+
+    _distinct_paths(train=args.train, validation=args.validation, output=args.output)
+    train = load_records(args.train, args.experiment)
+    validation = load_records(args.validation, args.experiment)
+    if not train or not validation:
+        print("no records of that experiment in one of the files", file=sys.stderr)
+        return 1
+    result = transfer(train, validation, args.coverage, args.reps)
+    result = {"train": args.train, "validation": args.validation, **result}
+    print(
+        f"train claims: {result['train_claims']}  validation claims: {result['validation_claims']}"
+    )
+    for target, rows in result["targets"].items():
+        print(f"\ntarget coverage >= {target} (thresholds chosen on train)")
+        print(
+            "strategy    thresholds(S,R)  train cov/prec  val cov  val prec (CI95)  diff vs current"
+        )
+        for st, r in rows.items():
+            if r is None:
+                print(f"{st:11s} not reachable on train")
+                continue
+            tr, va = r["train"], r["validation"]
+            print(
+                f"{st:11s} {str(r['params']):16s} {tr['coverage']}/{tr['precision']}".ljust(48)
+                + f"{va['coverage']}  {va['precision']} {r['precision_ci95']}  "
+                + f"{r.get('precision_minus_current_ci95', '')}"
+            )
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_rerank_records(args: argparse.Namespace, settings: Settings) -> int:
+    from rag_fact_checking.evaluation import rerank
+    from rag_fact_checking.evaluation.selective import load_records, save_records
+
+    _distinct_paths(records=args.records, output=args.output)
+    records = load_records(args.records)
+    scored = rerank.add_rerank_scores(
+        records, rerank.load_cross_encoder(args.reranker or rerank.DEFAULT_RERANKER)
+    )
+    save_records(scored, args.output)
+    print(f"{len(scored)} records scored -> {args.output}")
+    return 0
+
+
+def cmd_window_filters(args: argparse.Namespace, settings: Settings) -> int:
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation.selective import FILTERS, compare_filters, load_records
+
+    _distinct_paths(train=args.train, validation=args.validation, output=args.output)
+    train = load_records(args.train, "end_to_end")
+    validation = load_records(args.validation, "end_to_end")
+    if not train or not validation:
+        print("no end_to_end records in one of the files", file=sys.stderr)
+        return 1
+    if args.filters:
+        filters = args.filters
+    else:  # the rerank filters need scores added by `rerank-records`
+        scored = any("rerank" in w for r in train for w in r["windows"])
+        filters = [f for f in FILTERS if scored or not f.startswith("rerank")]
+    kwargs = {"filters": filters}
+    result = compare_filters(train, validation, targets=args.coverage, reps=args.reps, **kwargs)
+    print(f"validation claims: {result['validation_claims']}")
+    print("filter              strategy@target     windows  cov    prec   diff vs none (CI95)")
+    for f, e in result["filters"].items():
+        for key, r in e["results"].items():
+            if r is None:
+                print(f"{f:19s} {key:19s} not reachable on train")
+                continue
+            print(
+                f"{f:19s} {key:19s} {e['mean_windows']:<8} {r['coverage']:<6} "
+                f"{r['precision']:<6} {r.get('precision_minus_none_ci95', '')}"
+            )
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_eval_gold_sentences(args: argparse.Namespace, settings: Settings) -> int:
+    import dataclasses
+    from pathlib import Path
+
+    from rag_fact_checking.evaluation import scifact
+    from rag_fact_checking.evaluation.selective import save_records
+    from rag_fact_checking.verifier import build_verifier
+
+    root = Path(args.data_dir) if args.data_dir else settings.data_dir / "scifact"
+    corpus_rows = scifact.read_parquet(scifact.download(root, "corpus"))
+    sentences = {str(r["doc_id"]): list(r["abstract"]) for r in corpus_rows}
+    rows = scifact.read_parquet(scifact.download(root, args.split))
+    if args.verifier_model:
+        settings = dataclasses.replace(settings, verifier_model=args.verifier_model)
+    verifier = build_verifier(settings)
+    if verifier is None:
+        print("This needs a verifier (RAGFC_VERIFIER=nli).", file=sys.stderr)
+        return 1
+    claims = scifact.build_claims(rows)
+    records = scifact.gold_sentence_records(
+        claims, scifact.build_rationales(rows), sentences, verifier, args.threshold
+    )
+    save_records(records, args.records)
+    print(f"{len(records)} claims with gold evidence -> {args.records}")
     return 0
 
 
@@ -402,7 +569,85 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verifier-model", default=None, help="NLI model name or local checkpoint")
     s.add_argument("--data-dir", default=None, help="cache for the dataset and the indexes")
     s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.add_argument(
+        "--records",
+        default=None,
+        help="write one JSONL line per claim and experiment (windows and NLI probabilities)",
+    )
+    s.add_argument(
+        "--no-abstract-level",
+        action="store_true",
+        help="skip the published Abstract Label-Only metric (faster; for calibration runs)",
+    )
     s.set_defaults(func=cmd_eval_scifact)
+
+    s = sub.add_parser(
+        "decision-rules",
+        help="compare decision rules on saved records: precision at a given coverage",
+    )
+    s.add_argument("records", help="JSONL file written by `eval-scifact --records`")
+    s.add_argument(
+        "--experiment",
+        choices=["oracle", "end_to_end", "gold_sentences"],
+        default="end_to_end",
+    )
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.set_defaults(func=cmd_decision_rules)
+
+    s = sub.add_parser(
+        "eval-gold-sentences",
+        help="give the NLI only the annotated evidence sentences (isolates the verifier)",
+    )
+    s.add_argument("--split", default="validation", choices=["train", "validation"])
+    s.add_argument("--threshold", type=float, default=0.6)
+    s.add_argument("--verifier-model", default=None)
+    s.add_argument("--data-dir", default=None)
+    s.add_argument("--records", required=True, help="JSONL to write")
+    s.set_defaults(func=cmd_eval_gold_sentences)
+
+    s = sub.add_parser(
+        "decision-transfer",
+        help="choose thresholds on one set of records, report them on another",
+    )
+    s.add_argument("train", help="records of the claims the thresholds are chosen on")
+    s.add_argument("validation", help="records of the claims the thresholds are reported on")
+    s.add_argument(
+        "--experiment",
+        choices=["oracle", "end_to_end", "gold_sentences"],
+        default="end_to_end",
+    )
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.set_defaults(func=cmd_decision_transfer)
+
+    s = sub.add_parser(
+        "window-filters",
+        help="test stricter evidence-window filters on saved records (train -> validation)",
+    )
+    s.add_argument("train", help="records the thresholds are chosen on")
+    s.add_argument("validation", help="records the filters are reported on")
+    s.add_argument("--coverage", type=float, nargs="*", default=[0.3, 0.5])
+    s.add_argument("--reps", type=int, default=500, help="bootstrap resamples")
+    s.add_argument("--output", default=None, help="also write the JSON result to this file")
+    s.add_argument(
+        "--filters",
+        nargs="*",
+        default=None,
+        help="filters to compare (default: all; rerankK needs `rerank-records` output)",
+    )
+    s.set_defaults(func=cmd_window_filters)
+
+    s = sub.add_parser(
+        "rerank-records",
+        help="score the recorded evidence windows with a cross-encoder reranker",
+    )
+    s.add_argument("records", help="JSONL written by `eval-scifact --records`")
+    s.add_argument("output", help="JSONL to write (same records plus a rerank score per window)")
+    s.add_argument("--reranker", default=None, help="sentence-transformers CrossEncoder name")
+    s.set_defaults(func=cmd_rerank_records)
 
     s = sub.add_parser(
         "finetune-nli", help="fine-tune the NLI verifier on SciFact train (needs [ml,bench])"

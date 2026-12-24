@@ -246,6 +246,72 @@ def oracle_probs(
     return out
 
 
+def gold_sentence_records(
+    claims: Sequence[Claim],
+    rationales: dict[int, list[tuple[str, Verdict, list[int]]]],
+    sentences: dict[str, list[str]],
+    verifier: Any,
+    threshold: float = 0.6,
+) -> list[dict[str, Any]]:
+    """Give the NLI only the sentences annotators marked as evidence: no retrieval, no selection.
+
+    Only claims with gold evidence can be tested (SUPPORTED / REFUTED); a NOT_ENOUGH_INFO claim
+    has no rationale. One window per annotated rationale (the listed sentences of one abstract,
+    in order), aggregated with the shipped rule. This isolates the verifier from everything that
+    decides *which* text it sees.
+    """
+    from rag_fact_checking.schemas import Premise
+    from rag_fact_checking.verifier import aggregate_verdict
+
+    records = []
+    for c in claims:
+        premises = []
+        for doc_id, _label, idx in rationales.get(c.id, []):
+            doc = sentences.get(doc_id, [])
+            text = " ".join(doc[i] for i in sorted(idx) if i < len(doc))
+            if text:
+                premises.append(Premise(text, doc_id, "", f"{doc_id}#gold"))
+        if not premises:
+            continue
+        probs = list(verifier.entailment_probs(c.text, premises))
+        verdict, confidence = aggregate_verdict(probs, threshold)
+        records.append(make_record("gold_sentences", c, verdict, confidence, premises, probs))
+    return records
+
+
+def make_record(
+    experiment: str,
+    claim: Claim,
+    verdict: Verdict,
+    confidence: float,
+    premises: Sequence[Any],
+    probs: Sequence[Any],
+    retrieved: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """One JSON-serialisable line per (claim, experiment): everything needed to re-decide."""
+    return {
+        "experiment": experiment,
+        "claim_id": claim.id,
+        "claim": claim.text,
+        "gold": claim.label.value,
+        "relevant": list(claim.relevant),
+        "retrieved": list(retrieved) if retrieved is not None else None,
+        "verdict": verdict.value,
+        "confidence": round(float(confidence), 6),
+        "windows": [
+            {
+                "doc_id": p.doc_id,
+                "chunk_id": p.chunk_id,
+                "text": p.text,
+                "entailment": round(float(pr.get("entailment", 0.0)), 6),
+                "contradiction": round(float(pr.get("contradiction", 0.0)), 6),
+                "neutral": round(float(pr.get("neutral", 0.0)), 6),
+            }
+            for p, pr in zip(premises, probs, strict=True)
+        ],
+    }
+
+
 def sweep_threshold(
     gold: Sequence[Verdict], probs: Sequence[Sequence[Any]], thresholds: Sequence[float]
 ) -> dict[float, dict[str, Any]]:
@@ -293,12 +359,15 @@ def abstract_predictions(
     chunk_size: int = 200,
     chunk_overlap: int = 40,
     cache: dict[tuple[int, str], list[Any]] | None = None,
+    premise_filter: Callable[[str, list[Any]], list[Any]] | None = None,
 ) -> list[tuple[int, str, Verdict]]:
     """Label every candidate abstract of every claim on its own (full abstract as evidence).
 
     ``candidates[i]`` are the abstract ids to judge for ``claims[i]``: the cited abstracts in
     the "oracle abstract" setting, the retrieved ones in the "open" setting. NLI probabilities
-    are kept in ``cache`` so several thresholds or cut-offs reuse them.
+    are kept in ``cache`` so several thresholds or cut-offs reuse them. ``premise_filter(claim,
+    premises)`` may drop windows of one abstract before the NLI sees them (e.g. a reranker); a
+    cache must not be shared between runs that use different filters.
     """
     from rag_fact_checking.verifier import aggregate_verdict, select_premises
 
@@ -313,6 +382,8 @@ def abstract_predictions(
             if key not in cache:
                 chunks = chunk_documents([by_id[doc_id]], chunk_size, chunk_overlap, False)
                 premises = select_premises(claim.text, [Hit(ch, 1.0) for ch in chunks])
+                if premise_filter is not None and premises:
+                    premises = premise_filter(claim.text, premises)
                 cache[key] = (
                     list(verifier.entailment_probs(claim.text, premises)) if premises else []
                 )
@@ -335,8 +406,18 @@ def run_scifact(
     threshold: float = 0.6,
     ks: Sequence[int] = (1, 5, 10),
     progress: Callable[[str], None] | None = None,
+    records: list[dict[str, Any]] | None = None,
+    abstract_level: bool = True,
 ) -> dict[str, Any]:
-    """Run the three experiments; verification ones are skipped without a ``verifier``."""
+    """Run the three experiments; verification ones are skipped without a ``verifier``.
+
+    ``abstract_level=False`` skips the published-metric experiment (not needed to calibrate a
+    decision rule, and it is the slowest part).
+
+    ``records``, when given, is filled with one dict per (claim, experiment) holding the evidence
+    windows and their NLI probabilities, so the decision rule can be re-run offline
+    (see :mod:`rag_fact_checking.evaluation.selective`) without calling the model again.
+    """
     from rag_fact_checking.verifier import verify_claim
 
     say = progress or (lambda _msg: None)
@@ -364,7 +445,10 @@ def run_scifact(
             [by_id[d] for d in c.cited if d in by_id], chunk_size, chunk_overlap, False
         )
         hits = [Hit(ch, 1.0) for ch in chunks]
-        oracle.append(verify_claim(c.text, hits, verifier, threshold)[0])
+        verdict, conf, premises, probs = verify_claim(c.text, hits, verifier, threshold)
+        oracle.append(verdict)
+        if records is not None:
+            records.append(make_record("oracle", c, verdict, conf, premises, probs))
         if i % 50 == 0:
             say(f"oracle {i}/{len(claims)}")
     result["oracle"] = classification_report(gold, oracle)
@@ -374,15 +458,24 @@ def run_scifact(
     start = time.perf_counter()
     end_to_end = []
     for i, c in enumerate(claims, 1):
-        end_to_end.append(
-            verify_claim(c.text, retriever.retrieve(c.text, top_k), verifier, threshold)[0]
-        )
+        hits = retriever.retrieve(c.text, top_k)
+        verdict, conf, premises, probs = verify_claim(c.text, hits, verifier, threshold)
+        end_to_end.append(verdict)
+        if records is not None:
+            records.append(
+                make_record(
+                    "end_to_end", c, verdict, conf, premises, probs, retrieved=unique_docs(hits)
+                )
+            )
         if i % 50 == 0:
             say(f"end-to-end {i}/{len(claims)}")
     result["end_to_end"] = classification_report(gold, end_to_end)
     result["end_to_end"]["seconds_per_claim"] = round(
         (time.perf_counter() - start) / len(claims), 3
     )
+
+    if not abstract_level:
+        return result
 
     # 4. the published "Abstract Label-Only" metric, per (claim, abstract) pair
     cache: dict[tuple[int, str], list[Any]] = {}

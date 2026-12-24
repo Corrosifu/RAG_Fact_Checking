@@ -191,3 +191,74 @@ def test_abstract_predictions_judge_each_abstract_alone_and_cache():
         [claim], [["10"]], docs, verifier, chunk_size=50, chunk_overlap=5, cache=cache
     )
     assert len(verifier.calls) == n_calls  # second pass came from the cache
+
+
+def test_run_scifact_records_the_windows_and_probabilities():
+    docs = [Document("10", "Quantization reduces model size a lot.", "A")]
+    claims = [scifact.Claim(1, "doc10 quantization reduces model size", S, ("10",), ("10",))]
+    records: list = []
+    scifact.run_scifact(
+        FakeRetriever(docs),
+        StubVerifier(),
+        claims,
+        docs,
+        chunk_size=50,
+        chunk_overlap=5,
+        records=records,
+    )
+    assert [r["experiment"] for r in records] == ["oracle", "end_to_end"]
+    e2e = records[1]
+    assert e2e["gold"] == "SUPPORTED" and e2e["retrieved"] == ["10"]
+    assert e2e["verdict"] == "SUPPORTED"
+    # the stored probabilities are the verifier's own outputs, not placeholders
+    window = e2e["windows"][0]
+    assert window["text"] == "Quantization reduces model size a lot."
+    assert (window["entailment"], window["contradiction"], window["neutral"]) == (0.95, 0.02, 0.03)
+
+
+def test_gold_sentence_records_use_only_the_annotated_sentences():
+    seen = []
+
+    class Spy(StubVerifier):
+        def entailment_probs(self, claim, premises):
+            seen.extend(p.text for p in premises)
+            return super().entailment_probs(claim, premises)
+
+    claims = [
+        scifact.Claim(1, "a supported claim", S, ("10",), ("10",)),
+        scifact.Claim(2, "no evidence claim", N, ("30",), ()),
+    ]
+    rationales = {1: [("10", S, [2, 0])]}
+    sentences = {"10": ["First.", "Second.", "Third."]}
+    recs = scifact.gold_sentence_records(claims, rationales, sentences, Spy())
+    assert [r["claim_id"] for r in recs] == [1]  # the claim without a rationale is skipped
+    assert recs[0]["experiment"] == "gold_sentences"
+    assert seen == ["First. Third."]  # annotated sentences only, in document order
+
+
+def test_abstract_predictions_can_filter_windows_before_the_nli():
+    docs = [Document("10", "First sentence about doc10. Second sentence about doc10 too.", "T")]
+    claims = [scifact.Claim(1, "doc10 sentence", S, ("10",), ("10",))]
+
+    def run(premise_filter):
+        verifier = StubVerifier()
+        scifact.abstract_predictions(
+            claims,
+            [["10"]],
+            docs,
+            verifier,
+            chunk_size=50,
+            chunk_overlap=5,
+            premise_filter=premise_filter,
+        )
+        return verifier.calls
+
+    assert run(None) and run(None)[0][1] >= 1  # without a filter the NLI sees the window
+    seen_by_filter = []
+
+    def drop_all(claim, premises):
+        seen_by_filter.append(len(premises))
+        return []
+
+    assert run(drop_all) == []  # the filter's (empty) answer is what reaches the NLI
+    assert seen_by_filter and seen_by_filter[0] >= 1
