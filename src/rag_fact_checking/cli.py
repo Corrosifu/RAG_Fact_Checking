@@ -416,6 +416,7 @@ def cmd_finetune_nli(args: argparse.Namespace, settings: Settings) -> int:
         epochs=args.epochs,
         lr=args.lr,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         seed=args.seed,
         log=lambda m: print(m, file=sys.stderr),
     )
@@ -657,6 +658,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--epochs", type=int, default=3)
     s.add_argument("--lr", type=float, default=2e-5)
     s.add_argument("--batch-size", type=int, default=16)
+    s.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=None,
+        help="split each batch into passes of this size (same update, less memory)",
+    )
     s.add_argument("--holdout", type=float, default=0.15, help="share of train claims held out")
     s.add_argument(
         "--hard-negatives",

@@ -21,6 +21,7 @@ def finetune(
     epochs: int = 3,
     lr: float = 2e-5,
     batch_size: int = 16,
+    micro_batch_size: int | None = None,
     max_len: int = 192,
     seed: int = 0,
     log: Callable[[str], None] = print,
@@ -29,6 +30,11 @@ def finetune(
 
     ``evaluate(checkpoint_dir)`` returns a hold-out score (higher is better). The best
     checkpoint is copied to ``out_dir/best``. Class weights counter the neutral majority.
+
+    ``micro_batch_size`` splits each batch of ``batch_size`` pairs into smaller forward/backward
+    passes whose gradients are summed before one optimizer step. The update is the same as with
+    the whole batch (the class-weighted loss is normalised by the weights of the whole batch), so
+    it only trades speed for memory; use it for models too large to train with the full batch.
     """
     import torch
     from transformers import (
@@ -52,7 +58,11 @@ def finetune(
         ],
         dtype=torch.float,
     )
-    loss_fn = torch.nn.CrossEntropyLoss(weight=weights)
+    # Summed (not averaged) so that micro-batches add up to the loss of the whole batch.
+    loss_fn = torch.nn.CrossEntropyLoss(weight=weights, reduction="sum")
+    micro = micro_batch_size or batch_size
+    if micro <= 0 or micro > batch_size:
+        raise ValueError(f"micro_batch_size must be in 1..{batch_size}, got {micro}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     steps = epochs * ((len(pairs) + batch_size - 1) // batch_size)
     scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * steps), steps)
@@ -66,22 +76,29 @@ def finetune(
         total = 0.0
         for start in range(0, len(order), batch_size):
             batch = [pairs[i] for i in order[start : start + batch_size]]
-            enc = tokenizer(
-                [p.premise for p in batch],
-                [p.claim for p in batch],
-                truncation="only_first",
-                max_length=max_len,
-                padding=True,
-                return_tensors="pt",
-            )
-            labels = torch.tensor([label2id[p.label] for p in batch])
-            loss = loss_fn(model(**enc).logits, labels)
-            loss.backward()
+            labels_all = [label2id[p.label] for p in batch]
+            # A weighted mean divides by the weights of the batch's labels, not by its size.
+            norm = float(sum(weights[y] for y in labels_all))
+            batch_loss = 0.0
+            for lo in range(0, len(batch), micro):
+                part = batch[lo : lo + micro]
+                enc = tokenizer(
+                    [p.premise for p in part],
+                    [p.claim for p in part],
+                    truncation="only_first",
+                    max_length=max_len,
+                    padding=True,
+                    return_tensors="pt",
+                )
+                labels = torch.tensor(labels_all[lo : lo + micro])
+                loss = loss_fn(model(**enc).logits, labels) / norm
+                loss.backward()
+                batch_loss += loss.item()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
-            total += loss.item() * len(batch)
+            total += batch_loss * len(batch)
         ckpt = out / f"epoch-{epoch}"
         model.save_pretrained(ckpt)
         tokenizer.save_pretrained(ckpt)
