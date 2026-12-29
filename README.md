@@ -120,7 +120,15 @@ RAGFC_EMBEDDER=sentence-transformers RAGFC_GENERATOR=hf RAGFC_VERIFIER=nli ragfc
 |---|---|---|
 | `GET /health` | – | `{"status": "ok"}` |
 | `POST /query` | `{"query": "...", "top_k": 5, "verify": true}` | `{"text": "...", "sources": [...], "checks": [{sentence, status, confidence, evidence}]}` (`checks` is empty without a verifier) |
-| `POST /fact-check` | `{"claim": "...", "top_k": 5}` | `{"verdict", "confidence", "evidence": [...]}` (needs `RAGFC_VERIFIER=nli`) |
+| `POST /fact-check` | `{"claim": "...", "top_k": 5}` | `{"verdict", "reason", "confidence", "evidence": [...], "evidence_sentences": [...]}` (needs `RAGFC_VERIFIER=nli`) |
+
+`reason` says why: `supporting_evidence`, `contradicting_evidence`, and for `NOT_ENOUGH_INFO` either
+`conflicting_evidence` (strong passages on both sides), `inconclusive_evidence` (related passages, none
+strong enough) or `no_related_passage`. `confidence` is the raw score of the model, not a calibrated
+probability of being right. A claim must be a statement: a question is refused.
+
+To check medical claims, index the 5,183 abstracts of SciFact:
+`ragfc sample --medical && ragfc index` (needs `[bench]`).
 
 Errors are real HTTP codes: `422` invalid input, `503` index not built, `501` verifier not configured.
 

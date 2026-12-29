@@ -23,6 +23,16 @@ def _env_int(env: Mapping[str, str], key: str, default: int) -> int:
         raise ValueError(f"{key} must be an integer, got {raw!r}") from exc
 
 
+def _env_float(env: Mapping[str, str], key: str, default: float) -> float:
+    raw = env.get(key)
+    if raw in (None, ""):
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be a number, got {raw!r}") from exc
+
+
 def _env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
     raw = env.get(key)
     if raw in (None, ""):
@@ -64,6 +74,9 @@ class Settings:
     # Fact-checking.
     verifier: str = "none"  # "none" | "nli"
     verifier_model: str = "cross-encoder/nli-MiniLM2-L6-H768"
+    # Probability a passage must reach to support or contradict a claim. It belongs to the
+    # verifier model: choose it on held-out data again whenever ``verifier_model`` changes.
+    nli_threshold: float = 0.6
     # Check every sentence of a generated answer against the sources (needs a verifier).
     verify_answers: bool = True
 
@@ -90,6 +103,8 @@ class Settings:
             raise ValueError("need 0 < top_k <= candidates")
         if self.index_ef_search <= 0:
             raise ValueError("index_ef_search must be positive")
+        if not 0 < self.nli_threshold <= 1:
+            raise ValueError("nli_threshold must be in (0, 1]")
         if self.index_backend not in ("numpy", "faiss"):
             raise ValueError("index_backend must be 'numpy' or 'faiss'")
 
@@ -120,6 +135,7 @@ class Settings:
             max_context_chars=_env_int(env, "RAGFC_MAX_CONTEXT_CHARS", d.max_context_chars),
             verifier=get("VERIFIER", d.verifier),
             verifier_model=get("VERIFIER_MODEL", d.verifier_model),
+            nli_threshold=_env_float(env, "RAGFC_NLI_THRESHOLD", d.nli_threshold),
             verify_answers=_env_bool(env, "RAGFC_VERIFY_ANSWERS", d.verify_answers),
             hf_token=env.get("HF_TOKEN") or None,
         )

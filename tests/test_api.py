@@ -75,3 +75,15 @@ def test_query_returns_sentence_checks_and_honours_verify_flag(retriever):
     off = c.post("/query", json={"query": "What does quantization do?", "verify": False}).json()
     assert off["checks"] == []
     assert c.post("/query", json={"query": "x y", "verify": "maybe"}).status_code == 422
+
+
+def test_fact_check_returns_the_reason_and_refuses_questions(retriever):
+    from rag_fact_checking.pipeline import RAGPipeline
+    from stubs import StubVerifier
+
+    pipe = RAGPipeline(retriever, None, verifier=StubVerifier())
+    c = TestClient(create_app(lambda: pipe))
+    ok = c.post("/fact-check", json={"claim": "Quantization reduces the size of neural networks."})
+    assert ok.json()["reason"] == "supporting_evidence"
+    question = c.post("/fact-check", json={"claim": "Does quantization reduce model size?"})
+    assert question.status_code == 422 and "statement" in question.json()["detail"]

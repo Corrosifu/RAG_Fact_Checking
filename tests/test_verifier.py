@@ -5,6 +5,7 @@ from rag_fact_checking.schemas import Chunk, Hit, Premise, Verdict
 from rag_fact_checking.verifier import (
     aggregate_verdict,
     build_verifier,
+    explain_verdict,
     select_premises,
     to_evidence_sentences,
 )
@@ -170,3 +171,18 @@ def test_two_classes_mapping_to_the_same_name_are_rejected():
 
     with pytest.raises(ValueError, match="same NLI name"):
         normalise_labels({0: "SUPPORT", 1: "ENTAILMENT", 2: "REFUTE"})
+
+
+@pytest.mark.parametrize(
+    ("probs", "reason"),
+    [
+        ([p(e=0.9)], "supporting_evidence"),
+        ([p(c=0.9)], "contradicting_evidence"),
+        ([p(e=0.9), p(c=0.9)], "conflicting_evidence"),
+        ([p(e=0.5, c=0.4)], "inconclusive_evidence"),
+        ([], "no_related_passage"),
+    ],
+)
+def test_every_verdict_has_a_reason(probs, reason):
+    verdict, _ = aggregate_verdict(probs, 0.8)
+    assert explain_verdict(verdict, probs, 0.8).value == reason
