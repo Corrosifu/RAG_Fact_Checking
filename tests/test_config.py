@@ -67,3 +67,12 @@ def test_index_ef_search_setting():
     assert Settings.from_env({"RAGFC_INDEX_EF_SEARCH": "512"}).index_ef_search == 512
     with pytest.raises(ValueError, match="index_ef_search"):
         Settings(index_ef_search=0)
+
+
+def test_nli_threshold_setting():
+    assert Settings().nli_threshold == 0.6
+    assert Settings.from_env({"RAGFC_NLI_THRESHOLD": "0.8"}).nli_threshold == 0.8
+    with pytest.raises(ValueError, match="RAGFC_NLI_THRESHOLD"):
+        Settings.from_env({"RAGFC_NLI_THRESHOLD": "high"})
+    with pytest.raises(ValueError, match="nli_threshold"):
+        Settings(nli_threshold=0)

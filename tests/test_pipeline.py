@@ -94,3 +94,34 @@ def test_no_verification_without_verifier_or_for_the_no_evidence_fallback(retrie
     assert RAGPipeline(retriever, FixedGenerator(ANSWER)).ask("quantization?").checks == []
     p = RAGPipeline(retriever, FixedGenerator(NO_EVIDENCE), verifier=StubVerifier())
     assert p.ask("quantization?").checks == []
+
+
+def test_threshold_setting_reaches_the_verdict(settings, sample_corpus, monkeypatch):
+    import dataclasses
+
+    from rag_fact_checking import pipeline as module
+    from rag_fact_checking.corpus import build_index
+    from stubs import StubVerifier  # entailment 0.95
+
+    build_index(settings)
+    monkeypatch.setattr(module, "build_verifier", lambda s: StubVerifier())
+    claim = "Quantization reduces the memory footprint of neural networks."
+    assert RAGPipeline.from_settings(settings).fact_check(claim).verdict is Verdict.SUPPORTED
+    strict = dataclasses.replace(settings, nli_threshold=0.99)
+    result = RAGPipeline.from_settings(strict).fact_check(claim).to_dict()
+    assert (result["verdict"], result["reason"]) == ("NOT_ENOUGH_INFO", "inconclusive_evidence")
+
+
+def test_fact_check_says_when_the_corpus_has_nothing_related(retriever):
+    from stubs import StubVerifier
+
+    res = RAGPipeline(retriever, None, verifier=StubVerifier()).fact_check("Zebras eat granite.")
+    assert res.verdict is Verdict.NOT_ENOUGH_INFO and res.reason.value == "no_related_passage"
+
+
+def test_fact_check_refuses_a_question(retriever):
+    from rag_fact_checking.pipeline import NotAClaim
+    from stubs import StubVerifier
+
+    with pytest.raises(NotAClaim, match="statement"):
+        RAGPipeline(retriever, None, verifier=StubVerifier()).fact_check("Does LoRA work? ")

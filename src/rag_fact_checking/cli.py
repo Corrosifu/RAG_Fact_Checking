@@ -17,6 +17,16 @@ def _sample_file(name: str):
 
 
 def cmd_sample(args: argparse.Namespace, settings: Settings) -> int:
+    if args.medical:
+        from rag_fact_checking.corpus import save_documents
+        from rag_fact_checking.evaluation import scifact
+
+        path = scifact.download(settings.data_dir / "scifact", "corpus")
+        n = save_documents(
+            scifact.build_documents(scifact.read_parquet(path)), settings.corpus_path
+        )
+        print(f"Saved {n} abstracts to {settings.corpus_path}. Next: ragfc index")
+        return 0
     settings.corpus_path.parent.mkdir(parents=True, exist_ok=True)
     with resources.as_file(_sample_file("corpus.jsonl")) as src:
         shutil.copyfile(src, settings.corpus_path)
@@ -526,6 +536,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("sample", help="write the bundled demo corpus (no network)")
+    s.add_argument(
+        "--medical",
+        action="store_true",
+        help="download the 5,183 biomedical abstracts of SciFact instead (needs [bench])",
+    )
     s.set_defaults(func=cmd_sample)
 
     s = sub.add_parser("ingest", help="fetch papers from arXiv into the corpus")

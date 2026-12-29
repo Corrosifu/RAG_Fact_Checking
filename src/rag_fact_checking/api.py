@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from rag_fact_checking import __version__
 from rag_fact_checking.index import KnowledgeBaseNotFound
-from rag_fact_checking.pipeline import RAGPipeline, VerifierNotConfigured
+from rag_fact_checking.pipeline import NotAClaim, RAGPipeline, VerifierNotConfigured
 
 
 class QueryRequest(BaseModel):
@@ -56,6 +56,8 @@ def create_app(pipeline_factory: Callable[[], RAGPipeline] = RAGPipeline.from_se
             return get_pipeline().fact_check(req.claim, req.top_k).to_dict()
         except VerifierNotConfigured as exc:
             raise HTTPException(501, detail=str(exc)) from exc
+        except NotAClaim as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
 
     return app
 

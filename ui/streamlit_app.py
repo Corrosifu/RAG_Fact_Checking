@@ -19,6 +19,15 @@ STANCE_STYLE = {
 }
 
 
+REASONS = {
+    "supporting_evidence": "At least one passage supports the claim, none contradicts it.",
+    "contradicting_evidence": "At least one passage contradicts the claim, none supports it.",
+    "conflicting_evidence": "Some passages support the claim, others contradict it.",
+    "inconclusive_evidence": "Related passages were found, but none settles the claim.",
+    "no_related_passage": "None of the retrieved passages is related enough to the claim.",
+}
+
+
 def show_sources(sources: list[dict], label: str = "Sources") -> None:
     st.caption(label)
     for i, s in enumerate(sources, start=1):
@@ -76,7 +85,6 @@ def show_sentence(s: dict) -> None:
 def show_evidence_sentences(sentences: list[dict]) -> None:
     """The exact sentences the NLI model judged, strongest signal first."""
     if not sentences:
-        st.info("No sentence in the retrieved passages is related enough to the claim.")
         return
     decisive = [s for s in sentences if s["stance"] != "neutral"]
     neutral = [s for s in sentences if s["stance"] == "neutral"]
@@ -108,7 +116,8 @@ with tab_check:
         try:
             with st.spinner("Verifying…"):
                 data = post("/fact-check", {"claim": claim})
-            st.subheader(f"{data['verdict']} (confidence {data['confidence']:.0%})")
+            st.subheader(data["verdict"])
+            st.write(REASONS[data["reason"]])
             show_evidence_sentences(data["evidence_sentences"])
             show_sources(data["evidence"], "Retrieved passages")
         except BackendError as exc:

@@ -59,3 +59,15 @@ def test_network_failure_is_reported_without_traceback(monkeypatch, capsys):
     monkeypatch.setattr(ingestion.requests, "get", boom)
     assert main(["ingest", "--max-results", "2"]) == 1
     assert "proxy refused" in capsys.readouterr().err
+
+
+def test_medical_sample_writes_the_scifact_abstracts(data_dir, monkeypatch):
+    from rag_fact_checking.corpus import load_documents
+    from rag_fact_checking.evaluation import scifact
+
+    rows = [{"doc_id": 7, "title": "Aspirin", "abstract": ["Aspirin thins blood.", "It works."]}]
+    monkeypatch.setattr(scifact, "download", lambda root, name: root / name)
+    monkeypatch.setattr(scifact, "read_parquet", lambda path: rows)
+    assert main(["sample", "--medical"]) == 0
+    (doc,) = load_documents(data_dir / "corpus.jsonl")
+    assert (doc.id, doc.title, doc.text) == ("7", "Aspirin", "Aspirin thins blood. It works.")

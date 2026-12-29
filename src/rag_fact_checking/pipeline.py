@@ -13,6 +13,7 @@ from rag_fact_checking.schemas import Answer, FactCheckResult, Hit, Source
 from rag_fact_checking.verifier import (
     Verifier,
     build_verifier,
+    explain_verdict,
     to_evidence_sentences,
     verify_claim,
 )
@@ -20,6 +21,10 @@ from rag_fact_checking.verifier import (
 
 class VerifierNotConfigured(RuntimeError):
     """Fact-checking requested but RAGFC_VERIFIER is 'none'."""
+
+
+class NotAClaim(ValueError):
+    """The text to fact-check is a question: nothing can support or contradict it."""
 
 
 def to_source(hit: Hit, snippet_chars: int = 240) -> Source:
@@ -57,6 +62,7 @@ class RAGPipeline:
             build_verifier(settings),
             top_k=settings.top_k,
             max_new_tokens=settings.max_new_tokens,
+            nli_threshold=settings.nli_threshold,
             verify_answers=settings.verify_answers,
         )
 
@@ -105,6 +111,9 @@ class RAGPipeline:
                 "Fact-checking needs an NLI model: set RAGFC_VERIFIER=nli "
                 "(requires the 'ml' extra)."
             )
+        # The NLI model would score a question, but badly (HealthFC macro-F1: 0.33 instead of 0.71).
+        if claim.rstrip().endswith("?"):
+            raise NotAClaim("Fact-checking needs a statement, not a question: rephrase it.")
         start = perf_counter()
         hits = self.retriever.retrieve(claim, top_k or self.top_k)
         retrieved = perf_counter()
@@ -114,6 +123,7 @@ class RAGPipeline:
         result = FactCheckResult(
             claim,
             verdict,
+            explain_verdict(verdict, probs, self.nli_threshold),
             round(confidence, 4),
             [to_source(h) for h in hits],
             to_evidence_sentences(premises, probs, self.nli_threshold),

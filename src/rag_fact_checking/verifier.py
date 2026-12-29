@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 from rag_fact_checking.config import Settings
-from rag_fact_checking.schemas import EvidenceSentence, Hit, Premise, Verdict
+from rag_fact_checking.schemas import EvidenceSentence, Hit, Premise, Reason, Verdict
 from rag_fact_checking.textutils import (
     clean_text,
     content_terms,
@@ -94,6 +94,19 @@ def aggregate_verdict(
     if con >= threshold:
         return Verdict.REFUTED, con
     return Verdict.NOT_ENOUGH_INFO, 1.0 - max(ent, con)
+
+
+def explain_verdict(verdict: Verdict, per_passage: Sequence[Probs], threshold: float) -> Reason:
+    """Why :func:`aggregate_verdict` answered ``verdict`` on these probabilities."""
+    if verdict is Verdict.SUPPORTED:
+        return Reason.SUPPORTING_EVIDENCE
+    if verdict is Verdict.REFUTED:
+        return Reason.CONTRADICTING_EVIDENCE
+    if not per_passage:
+        return Reason.NO_RELATED_PASSAGE
+    if max(p.get("entailment", 0.0) for p in per_passage) >= threshold:
+        return Reason.CONFLICTING_EVIDENCE  # entailment alone would have been SUPPORTED
+    return Reason.INCONCLUSIVE_EVIDENCE
 
 
 # Models fine-tuned on fact-checking data name their classes after the verdict, not after NLI.

@@ -100,10 +100,21 @@ class Verdict(str, Enum):
     NOT_ENOUGH_INFO = "NOT_ENOUGH_INFO"
 
 
+class Reason(str, Enum):
+    """Why a verdict was given; tells the three kinds of NOT_ENOUGH_INFO apart."""
+
+    SUPPORTING_EVIDENCE = "supporting_evidence"
+    CONTRADICTING_EVIDENCE = "contradicting_evidence"
+    CONFLICTING_EVIDENCE = "conflicting_evidence"  # strong passages on both sides
+    INCONCLUSIVE_EVIDENCE = "inconclusive_evidence"  # related passages, none strong enough
+    NO_RELATED_PASSAGE = "no_related_passage"  # no retrieved passage was worth judging
+
+
 @dataclass(frozen=True)
 class FactCheckResult:
     claim: str
     verdict: Verdict
+    reason: Reason
     confidence: float
     evidence: list[Source]
     evidence_sentences: list[EvidenceSentence] = field(default_factory=list)
@@ -111,4 +122,5 @@ class FactCheckResult:
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["verdict"] = self.verdict.value
+        out["reason"] = self.reason.value
         return out
